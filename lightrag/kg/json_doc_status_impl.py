@@ -283,6 +283,7 @@ class JsonDocStatusStorage(DocStatusStorage):
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
         file_path_filter: str | None = None,
+        org_id: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination support
 
@@ -293,6 +294,7 @@ class JsonDocStatusStorage(DocStatusStorage):
             sort_field: Field to sort by ('created_at', 'updated_at', 'id')
             sort_direction: Sort direction ('asc' or 'desc')
             file_path_filter: Case-insensitive substring matched against file_path
+            org_id: Only documents of this organization, when given
 
         Returns:
             Tuple of (list of (doc_id, DocProcessingStatus) tuples, total_count)
@@ -323,6 +325,9 @@ class JsonDocStatusStorage(DocStatusStorage):
                     status_filter is not None
                     and doc_data.get("status") != status_filter.value
                 ):
+                    continue
+
+                if org_id is not None and doc_data.get("org_id", "") != org_id:
                     continue
 
                 # Apply file path filter
@@ -385,19 +390,20 @@ class JsonDocStatusStorage(DocStatusStorage):
         return paginated_docs, total_count
 
     async def get_all_status_counts(
-        self, file_path_filter: str | None = None
+        self, file_path_filter: str | None = None, org_id: str | None = None
     ) -> dict[str, int]:
         """Get counts of documents in each status for all documents
 
         Args:
             file_path_filter: Case-insensitive substring matched against file_path
+            org_id: Only documents of this organization, when given
 
         Returns:
             Dictionary mapping status names to counts, including 'all' field
         """
         file_path_filter = normalize_search_filter(file_path_filter)
 
-        if file_path_filter is None:
+        if file_path_filter is None and org_id is None:
             counts = await self.get_status_counts()
         else:
             counts = {status.value: 0 for status in DocStatus}
@@ -405,7 +411,9 @@ class JsonDocStatusStorage(DocStatusStorage):
                 raise StorageNotInitializedError("JsonDocStatusStorage")
             async with self._storage_lock:
                 for doc in self._data.values():
-                    if matches_file_path_filter(
+                    if org_id is not None and doc.get("org_id", "") != org_id:
+                        continue
+                    if file_path_filter is None or matches_file_path_filter(
                         doc.get("file_path"), file_path_filter
                     ):
                         counts[doc["status"]] += 1

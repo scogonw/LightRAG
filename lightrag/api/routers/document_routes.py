@@ -21,6 +21,7 @@ from fastapi import (
     Header,
     HTTPException,
     Query,
+    Request,
     UploadFile,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -35,6 +36,13 @@ from lightrag.utils import (
     sanitize_text_for_encoding,
 )
 from lightrag.api.utils_api import get_combined_auth_dependency
+from lightrag.api.org_scope import (
+    belongs_to_org,
+    exclusively_org,
+    record_org,
+    refuse_org_scoped,
+    request_org_id,
+)
 from ..config import global_args
 
 
@@ -2617,7 +2625,9 @@ def create_document_routes(
     @router.post(
         "/scan", response_model=ScanResponse, dependencies=[Depends(combined_auth)]
     )
-    async def scan_for_new_documents(background_tasks: BackgroundTasks):
+    async def scan_for_new_documents(
+        background_tasks: BackgroundTasks, http_request: Request
+    ):
         """
         Trigger the scanning process for new documents.
 
@@ -2628,6 +2638,8 @@ def create_document_routes(
         Returns:
             ScanResponse: A response object containing the scanning status and track_id
         """
+        # Files in the input folder carry no organization.
+        refuse_org_scoped(http_request, "Scanning the input folder")
         # Generate track_id with "scan" prefix for scanning operation
         track_id = generate_track_id("scan")
 
@@ -2731,6 +2743,15 @@ def create_document_routes(
 
             # Check if filename already exists in doc_status storage
             existing_doc_data = await rag.doc_status.get_doc_by_file_path(safe_filename)
+            if existing_doc_data and record_org(existing_doc_data) != x_org_id:
+                # File names are unique across the whole server, so another
+                # organization's file still blocks this one; say so without
+                # revealing its status or track.
+                return InsertResponse(
+                    status="duplicated",
+                    message=f"A file named '{safe_filename}' already exists on this server. Rename the file and upload it again.",
+                    track_id="",
+                )
             if existing_doc_data:
                 # Get document status and track_id from existing document
                 status = existing_doc_data.get("status", "unknown")
@@ -2968,7 +2989,7 @@ def create_document_routes(
     @router.delete(
         "", response_model=ClearDocumentsResponse, dependencies=[Depends(combined_auth)]
     )
-    async def clear_documents():
+    async def clear_documents(http_request: Request):
         """
         Clear all documents from the RAG system.
 
@@ -2989,6 +3010,7 @@ def create_document_routes(
             HTTPException: Raised when a serious error occurs during the clearing process,
                           with status code 500 and error details in the detail field.
         """
+        refuse_org_scoped(http_request, "Clearing all documents")
         from lightrag.kg.shared_storage import (
             get_namespace_data,
             get_namespace_lock,
@@ -3164,7 +3186,7 @@ def create_document_routes(
         dependencies=[Depends(combined_auth)],
         response_model=PipelineStatusResponse,
     )
-    async def get_pipeline_status() -> PipelineStatusResponse:
+    async def get_pipeline_status(http_request: Request) -> PipelineStatusResponse:
         """
         Get the current status of the document indexing pipeline.
 
@@ -3198,6 +3220,31 @@ def create_document_routes(
             pipeline_status = await get_namespace_data(
                 "pipeline_status", workspace=rag.workspace
             )
+
+            org_id = request_org_id(http_request)
+            if org_id is not None:
+                # One pipeline serves every organization, and its job name and
+                # history name other organizations' files, documents and
+                # entities. An organization sees whether it is busy and its own
+                # backlog (pending and processing documents) only.
+                async with get_namespace_lock(
+                    "pipeline_status", workspace=rag.workspace
+                ):
+                    busy = bool(pipeline_status.get("busy", False))
+                    request_pending = bool(pipeline_status.get("request_pending", False))
+                counts = await rag.doc_status.get_all_status_counts(org_id=org_id)
+                backlog = sum(
+                    counts.get(key, 0)
+                    for key in (DocStatus.PENDING.value, DocStatus.PROCESSING.value)
+                )
+                return PipelineStatusResponse(
+                    busy=busy,
+                    request_pending=request_pending,
+                    job_name="",
+                    docs=backlog,
+                    latest_message="",
+                    history_messages=[],
+                )
             pipeline_status_lock = get_namespace_lock(
                 "pipeline_status", workspace=rag.workspace
             )
@@ -3261,6 +3308,7 @@ def create_document_routes(
 
     @router.get("/health", dependencies=[Depends(combined_auth)])
     async def document_health(
+        http_request: Request,
         include_class: Optional[str] = Query(
             None,
             description=(
@@ -3290,10 +3338,10 @@ def create_document_routes(
         """
         from lightrag.kg.opensearch_audit import CLASSES, audit_document_health
 
-        if include_class is not None and include_class not in CLASSES:
+        if include_class is not None and include_class not in (*CLASSES, "all"):
             raise HTTPException(
                 status_code=422,
-                detail=f"include_class must be one of {', '.join(CLASSES)}",
+                detail=f"include_class must be one of {', '.join(CLASSES)}, all",
             )
 
         stores = {
@@ -3324,6 +3372,7 @@ def create_document_routes(
                 vdb_index=rag.chunks_vdb._index_name,
                 full_index=rag.full_docs._index_name,
                 include_class=include_class,
+                org_id=request_org_id(http_request),
             )
         except HTTPException:
             raise
@@ -3336,7 +3385,7 @@ def create_document_routes(
     @router.get(
         "", response_model=DocsStatusesResponse, dependencies=[Depends(combined_auth)]
     )
-    async def documents() -> DocsStatusesResponse:
+    async def documents(http_request: Request) -> DocsStatusesResponse:
         """
         Get the status of all documents in the system. This endpoint is deprecated; use /documents/paginated instead.
         To prevent excessive resource consumption, a maximum of 1,000 records is returned.
@@ -3365,6 +3414,7 @@ def create_document_routes(
 
             tasks = [rag.get_docs_by_status(status) for status in statuses]
             results: List[Dict[str, DocProcessingStatus]] = await asyncio.gather(*tasks)
+            org_id = request_org_id(http_request)
 
             response = DocsStatusesResponse()
             total_documents = 0
@@ -3376,6 +3426,8 @@ def create_document_routes(
                 status = statuses[idx]
                 docs_list = []
                 for doc_id, doc_status in result.items():
+                    if org_id is not None and record_org(doc_status) != org_id:
+                        continue
                     docs_list.append((doc_id, doc_status))
                 status_documents.append((status, docs_list))
 
@@ -3454,6 +3506,7 @@ def create_document_routes(
     async def delete_document(
         delete_request: DeleteDocRequest,
         background_tasks: BackgroundTasks,
+        http_request: Request,
     ) -> DeleteDocByIdResponse:
         """
         Delete documents and all their associated data by their IDs using background processing.
@@ -3479,6 +3532,25 @@ def create_document_routes(
               - 500: If an unexpected internal error occurs during initialization.
         """
         doc_ids = delete_request.doc_ids
+
+        org_id = request_org_id(http_request)
+        if org_id is not None:
+            # Every id must be this organization's. The whole batch is refused
+            # rather than silently trimmed, so the caller cannot mistake it for
+            # a full delete.
+            records = await asyncio.gather(
+                *(rag.doc_status.get_by_id(doc_id) for doc_id in doc_ids)
+            )
+            foreign = [
+                doc_id
+                for doc_id, record in zip(doc_ids, records)
+                if record is not None and record_org(record) != org_id
+            ]
+            if foreign:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Document not found: {', '.join(foreign)}",
+                )
 
         try:
             from lightrag.kg.shared_storage import (
@@ -3831,7 +3903,9 @@ def create_document_routes(
         dependencies=[Depends(combined_auth)],
         summary="Check whether a document has been deleted.",
     )
-    async def check_deletion_status(doc_id: str) -> CheckDeletionStatusResponse:
+    async def check_deletion_status(
+        doc_id: str, http_request: Request
+    ) -> CheckDeletionStatusResponse:
         """
         Check whether a document has been deleted by looking up its status.
 
@@ -3849,6 +3923,11 @@ def create_document_routes(
         """
         try:
             existing_doc = await rag.doc_status.get_by_id(doc_id)
+            org_id = request_org_id(http_request)
+            if org_id is not None and record_org(existing_doc) != org_id:
+                # Another organization's document reads as absent, so this is
+                # not a way to probe which document ids exist.
+                existing_doc = None
             return CheckDeletionStatusResponse(
                 doc_id=doc_id,
                 deleted=existing_doc is None,
@@ -3863,7 +3942,7 @@ def create_document_routes(
         response_model=ClearCacheResponse,
         dependencies=[Depends(combined_auth)],
     )
-    async def clear_cache(request: ClearCacheRequest):
+    async def clear_cache(request: ClearCacheRequest, http_request: Request):
         """
         Clear all cache data from the LLM response cache storage.
 
@@ -3879,6 +3958,7 @@ def create_document_routes(
         Raises:
             HTTPException: If an error occurs during cache clearing (500).
         """
+        refuse_org_scoped(http_request, "Clearing the LLM cache")
         try:
             # Call the aclear_cache method (no modes parameter)
             await rag.aclear_cache()
@@ -3897,7 +3977,7 @@ def create_document_routes(
         response_model=DeletionResult,
         dependencies=[Depends(combined_auth)],
     )
-    async def delete_entity(request: DeleteEntityRequest):
+    async def delete_entity(request: DeleteEntityRequest, http_request: Request):
         """
         Delete an entity and all its relationships from the knowledge graph.
 
@@ -3910,6 +3990,23 @@ def create_document_routes(
         Raises:
             HTTPException: If the entity is not found (404) or an error occurs (500).
         """
+        org_id = request_org_id(http_request)
+        if org_id is not None:
+            node = await rag.chunk_entity_relation_graph.get_node(request.entity_name)
+            if not belongs_to_org(node, org_id):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Entity '{request.entity_name}' not found.",
+                )
+            if not exclusively_org(node, org_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Entity '{request.entity_name}' is also drawn from other "
+                        "organizations' documents, so it cannot be deleted for one "
+                        "organization. Delete the source documents instead."
+                    ),
+                )
         try:
             result = await rag.adelete_by_entity(entity_name=request.entity_name)
             if result.status == "not_found":
@@ -3932,7 +4029,7 @@ def create_document_routes(
         response_model=DeletionResult,
         dependencies=[Depends(combined_auth)],
     )
-    async def delete_relation(request: DeleteRelationRequest):
+    async def delete_relation(request: DeleteRelationRequest, http_request: Request):
         """
         Delete a relationship between two entities from the knowledge graph.
 
@@ -3945,6 +4042,24 @@ def create_document_routes(
         Raises:
             HTTPException: If the relation is not found (404) or an error occurs (500).
         """
+        org_id = request_org_id(http_request)
+        if org_id is not None:
+            edge = await rag.chunk_entity_relation_graph.get_edge(
+                request.source_entity, request.target_entity
+            )
+            label = f"'{request.source_entity}' -> '{request.target_entity}'"
+            if not belongs_to_org(edge, org_id):
+                raise HTTPException(
+                    status_code=404, detail=f"Relation {label} not found."
+                )
+            if not exclusively_org(edge, org_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Relation {label} is also drawn from other organizations' "
+                        "documents, so it cannot be deleted for one organization."
+                    ),
+                )
         try:
             result = await rag.adelete_by_relation(
                 source_entity=request.source_entity,
@@ -3970,7 +4085,9 @@ def create_document_routes(
         response_model=TrackStatusResponse,
         dependencies=[Depends(combined_auth)],
     )
-    async def get_track_status(track_id: str) -> TrackStatusResponse:
+    async def get_track_status(
+        track_id: str, http_request: Request
+    ) -> TrackStatusResponse:
         """
         Get the processing status of documents by tracking ID.
 
@@ -3998,6 +4115,14 @@ def create_document_routes(
 
             # Get documents by track_id
             docs_by_track_id = await rag.aget_docs_by_track_id(track_id)
+            org_id = request_org_id(http_request)
+            if org_id is not None:
+                # Another organization's track reads as an unknown one.
+                docs_by_track_id = {
+                    doc_id: doc_status
+                    for doc_id, doc_status in docs_by_track_id.items()
+                    if record_org(doc_status) == org_id
+                }
 
             # Convert to response format
             documents = []
@@ -4048,6 +4173,7 @@ def create_document_routes(
     )
     async def get_documents_paginated(
         request: DocumentsRequest,
+        http_request: Request,
     ) -> PaginatedDocsResponse:
         """
         Get documents with pagination support.
@@ -4071,9 +4197,14 @@ def create_document_routes(
                 - status_counts: Count of documents by status, restricted to
                   documents matching file_path_filter when one is supplied
 
+        A request naming an organization (``X-Org-Id``, or the org a Scogo
+        token was verified for) sees only that organization's documents, in
+        both the page and ``status_counts``. Without one, every document.
+
         Raises:
             HTTPException: If an error occurs while retrieving documents (500).
         """
+        org_id = request_org_id(http_request)
         trace_id = uuid4().hex[:8]
         request_start = time.perf_counter()
         status_filter_value = (
@@ -4133,6 +4264,7 @@ def create_document_routes(
                         sort_field=request.sort_field,
                         sort_direction=request.sort_direction,
                         file_path_filter=request.file_path_filter,
+                        **({"org_id": org_id} if org_id is not None else {}),
                     ),
                 )
             )
@@ -4143,6 +4275,7 @@ def create_document_routes(
                     # the matching documents rather than the whole corpus.
                     rag.doc_status.get_all_status_counts(
                         file_path_filter=request.file_path_filter,
+                        **({"org_id": org_id} if org_id is not None else {}),
                     ),
                 )
             )
@@ -4267,7 +4400,9 @@ def create_document_routes(
         response_model=StatusCountsResponse,
         dependencies=[Depends(combined_auth)],
     )
-    async def get_document_status_counts() -> StatusCountsResponse:
+    async def get_document_status_counts(
+        http_request: Request,
+    ) -> StatusCountsResponse:
         """
         Get counts of documents by status.
 
@@ -4281,7 +4416,10 @@ def create_document_routes(
             HTTPException: If an error occurs while retrieving status counts (500).
         """
         try:
-            status_counts = await rag.doc_status.get_all_status_counts()
+            org_id = request_org_id(http_request)
+            status_counts = await rag.doc_status.get_all_status_counts(
+                **({"org_id": org_id} if org_id is not None else {})
+            )
             return StatusCountsResponse(status_counts=status_counts)
 
         except Exception as e:
@@ -4352,7 +4490,9 @@ def create_document_routes(
         response_model=ReprocessResponse,
         dependencies=[Depends(combined_auth)],
     )
-    async def reprocess_failed_documents(background_tasks: BackgroundTasks):
+    async def reprocess_failed_documents(
+        background_tasks: BackgroundTasks, http_request: Request
+    ):
         """
         Reprocess failed and pending documents.
 
@@ -4377,6 +4517,7 @@ def create_document_routes(
         Raises:
             HTTPException: If an error occurs while initiating reprocessing (500).
         """
+        refuse_org_scoped(http_request, "Reprocessing failed documents")
         try:
             # Start the reprocessing in the background
             # Note: Reprocessed documents retain their original track_id from initial upload
@@ -4398,7 +4539,7 @@ def create_document_routes(
         response_model=CancelPipelineResponse,
         dependencies=[Depends(combined_auth)],
     )
-    async def cancel_pipeline():
+    async def cancel_pipeline(http_request: Request):
         """
         Request cancellation of the currently running pipeline.
 
@@ -4419,6 +4560,7 @@ def create_document_routes(
         Raises:
             HTTPException: If an error occurs while setting cancellation flag (500).
         """
+        refuse_org_scoped(http_request, "Cancelling the pipeline")
         try:
             from lightrag.kg.shared_storage import (
                 get_namespace_data,

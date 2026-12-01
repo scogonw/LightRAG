@@ -20,6 +20,16 @@ def _require_non_empty_description(
         )
 
 
+
+#: Tenant fields a caller may set on a record it creates: the owning
+#: organization and its per-source metadata entries (see ``operate``).
+_TENANT_FIELDS = ("org_id", "metadata")
+
+
+def _tenant_fields(data: dict[str, Any]) -> dict[str, Any]:
+    """The tenant fields present in ``data``, so a created record keeps its owner."""
+    return {key: data[key] for key in _TENANT_FIELDS if key in data}
+
 async def _persist_graph_updates(
     entities_vdb=None,
     relationships_vdb=None,
@@ -964,6 +974,7 @@ async def acreate_entity(
                 "source_id": entity_data.get("source_id", "manual_creation"),
                 "file_path": entity_data.get("file_path", "manual_creation"),
                 "created_at": int(time.time()),
+                **_tenant_fields(entity_data),
             }
 
             # Add entity to knowledge graph
@@ -987,6 +998,7 @@ async def acreate_entity(
                     "description": description,
                     "entity_type": entity_type,
                     "file_path": entity_data.get("file_path", "manual_creation"),
+                    **_tenant_fields(entity_data),
                 }
             }
 
@@ -1096,6 +1108,7 @@ async def acreate_relation(
                 "weight": float(relation_data.get("weight", 1.0)),
                 "file_path": relation_data.get("file_path", "manual_creation"),
                 "created_at": int(time.time()),
+                **_tenant_fields(relation_data),
             }
 
             # Add relation to knowledge graph
@@ -1132,6 +1145,7 @@ async def acreate_relation(
                     "keywords": keywords,
                     "weight": weight,
                     "file_path": relation_data.get("file_path", "manual_creation"),
+                    **_tenant_fields(relation_data),
                 }
             }
 

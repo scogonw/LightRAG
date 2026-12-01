@@ -20,6 +20,7 @@ from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
 from starlette.status import HTTP_403_FORBIDDEN
 from .auth import auth_handler
 from .config import ollama_server_infos, global_args, get_env_value
+from . import scogo_auth
 
 logger = logging.getLogger("lightrag")
 
@@ -147,8 +148,26 @@ def get_combined_auth_dependency(api_key: Optional[str] = None):
         if is_whitelisted(path):
             return  # Whitelist path, allow access
 
+        # 1b. A valid API key is enough on its own, whatever else the request
+        # carries. Backend services keep working if a Bearer header is present too.
+        if (
+            api_key_configured
+            and api_key_header_value
+            and api_key_header_value == api_key
+        ):
+            return
+
         # 2. Validate token first if provided in the request (Ensure 401 error if token is invalid)
         if token:
+            # A Scogo user's access token is not one this server signs: iceberg-api
+            # verifies it, and it opens only the org-scoped routes (see scogo_auth).
+            verifier = scogo_auth.scogo_verifier
+            if verifier.enabled and not scogo_auth.looks_like_lightrag_token(
+                token, auth_handler.algorithm
+            ):
+                await scogo_auth.authorize_scogo_token(request, token, verifier)
+                return
+
             try:
                 token_info = auth_handler.validate_token(token)
 

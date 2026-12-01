@@ -1011,6 +1011,7 @@ class RedisDocStatusStorage(DocStatusStorage):
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
         file_path_filter: str | None = None,
+        org_id: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination support
 
@@ -1025,6 +1026,11 @@ class RedisDocStatusStorage(DocStatusStorage):
         Returns:
             Tuple of (list of (doc_id, DocProcessingStatus) tuples, total_count)
         """
+        if org_id is not None:
+            raise NotImplementedError(
+                "Org-scoped document listing is only supported by the OpenSearch "
+                "and JSON doc status storages"
+            )
         # Validate parameters
         if page < 1:
             page = 1
@@ -1142,7 +1148,7 @@ class RedisDocStatusStorage(DocStatusStorage):
         return paginated_docs, total_count
 
     async def get_all_status_counts(
-        self, file_path_filter: str | None = None
+        self, file_path_filter: str | None = None, org_id: str | None = None
     ) -> dict[str, int]:
         """Get counts of documents in each status for all documents
 
@@ -1152,6 +1158,11 @@ class RedisDocStatusStorage(DocStatusStorage):
         Returns:
             Dictionary mapping status names to counts, including 'all' field
         """
+        if org_id is not None:
+            raise NotImplementedError(
+                "Org-scoped document listing is only supported by the OpenSearch "
+                "and JSON doc status storages"
+            )
         counts = await self._scan_status_counts(
             normalize_search_filter(file_path_filter)
         )

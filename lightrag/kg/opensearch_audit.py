@@ -39,17 +39,35 @@ ACTIONABLE_CLASSES = ("orphan", "inert")
 CLASSES = ("healthy", "orphan", "shared", "inert", "empty")
 
 
-async def _scroll(client, index, source):
-    """Yield every hit in an index, paging with the scroll API."""
-    resp = await client.search(
-        index=index, scroll=_SCROLL, body={"size": _PAGE, "_source": source}
-    )
+#: Ids per query when reading one organization's chunks and documents by id;
+#: well under OpenSearch's default ``index.max_terms_count`` (65,536).
+_ID_BATCH = 10000
+
+
+async def _scroll(client, index, source, query: dict | None = None):
+    """Yield every hit in an index (or those matching ``query``), paging with the scroll API."""
+    body: dict[str, Any] = {"size": _PAGE, "_source": source}
+    if query is not None:
+        body["query"] = query
+    resp = await client.search(index=index, scroll=_SCROLL, body=body)
     scroll_id = resp["_scroll_id"]
     while resp["hits"]["hits"]:
         for hit in resp["hits"]["hits"]:
             yield hit
         resp = await client.scroll(scroll_id=scroll_id, scroll=_SCROLL)
         scroll_id = resp["_scroll_id"]
+
+
+async def _hits(client, index, source, ids: list[str] | None):
+    """Every hit in ``index``, or only those with the given ids when ``ids`` is set."""
+    if ids is None:
+        async for hit in _scroll(client, index, source):
+            yield hit
+        return
+    for start in range(0, len(ids), _ID_BATCH):
+        batch = ids[start : start + _ID_BATCH]
+        async for hit in _scroll(client, index, source, {"ids": {"values": batch}}):
+            yield hit
 
 
 def classify(owned: int, declared: int, chunk_list: list, alive_ids: set, marked: bool) -> str:
@@ -89,16 +107,31 @@ async def audit_document_health(
     vdb_index: str,
     full_index: str,
     include_class: str | None = None,
+    org_id: str | None = None,
 ) -> dict[str, Any]:
     """Classify every document and check the storage integrity invariants.
 
     ``include_class`` additionally returns the full listing for one class; the
     default response carries only the actionable ones, because ``healthy`` can
     run to thousands of rows.
+
+    With ``org_id`` it audits that organization only: its documents, and the
+    chunks those documents list (which may also be listed by another org's
+    identical document, so ``shared`` still classifies correctly). Nothing about
+    another organization's documents is returned.
     """
+    status_query = None
+    if org_id is not None:
+        from lightrag.kg.opensearch_impl import _org_id_clause
+
+        status_query = _org_id_clause(org_id)
+
     docs: dict[str, dict[str, Any]] = {}
     async for hit in _scroll(
-        client, status_index, ["file_path", "chunks_count", "chunks_list", "created_at"]
+        client,
+        status_index,
+        ["file_path", "chunks_count", "chunks_list", "created_at"],
+        status_query,
     ):
         src = hit["_source"]
         docs[hit["_id"]] = {
@@ -116,7 +149,15 @@ async def audit_document_health(
     contaminated: list[str] = []
     no_metadata: list[str] = []
 
-    async for hit in _scroll(client, kv_index, ["full_doc_id", "metadata", "org_id"]):
+    # Scoped to one org: only the chunks its documents list, and its documents.
+    chunk_ids = (
+        sorted({cid for info in docs.values() for cid in info["chunks_list"]})
+        if org_id is not None
+        else None
+    )
+    doc_ids = sorted(docs) if org_id is not None else None
+
+    async for hit in _hits(client, kv_index, ["full_doc_id", "metadata", "org_id"], chunk_ids):
         src = hit["_source"]
         alive_ids.add(hit["_id"])
         doc_id = src.get("full_doc_id")
@@ -141,14 +182,14 @@ async def audit_document_health(
                     contaminated.append(hit["_id"])
 
     vdb_levels: dict[str, frozenset] = {}
-    async for hit in _scroll(client, vdb_index, ["metadata"]):
+    async for hit in _hits(client, vdb_index, ["metadata"], chunk_ids):
         entries = normalize_metadata_entries(hit["_source"].get("metadata"))
         vdb_levels[hit["_id"]] = frozenset(
             str(e.get("access_level")) for e in entries
         )
 
     anchors: dict[str, str | None] = {}
-    async for hit in _scroll(client, full_index, ["metadata"]):
+    async for hit in _hits(client, full_index, ["metadata"], doc_ids):
         meta = hit["_source"].get("metadata") or {}
         anchors[hit["_id"]] = meta.get("resource_id")
 
