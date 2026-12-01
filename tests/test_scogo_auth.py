@@ -366,3 +366,45 @@ def test_opensearch_doc_status_query_adds_the_org_clause():
     scoped = _build_doc_status_query(DocStatus.PROCESSED, "report", "org_a")
     assert _org_id_clause("org_a") in scoped["bool"]["must"]
     assert {"term": {"status": DocStatus.PROCESSED.value}} in scoped["bool"]["must"]
+
+
+# --- query filters from a token caller (review: query filters bypass org limits) ---
+
+
+def _query_client(monkeypatch, profiles):
+    from lightrag.api.routers import query_routes
+
+    monkeypatch.setattr(scogo_auth, "scogo_verifier", make_verifier(profiles))
+    monkeypatch.setattr(query_routes, "router", APIRouter(tags=["query"]))
+    rag = MagicMock()
+    rag.aquery_data = AsyncMock(
+        return_value={"status": "success", "message": "", "data": {}, "metadata": {}}
+    )
+    app = FastAPI()
+    app.include_router(query_routes.create_query_routes(rag, API_KEY))
+    return TestClient(app), rag
+
+
+def test_a_token_caller_cannot_widen_a_query_with_metadata_filter(monkeypatch, profiles):
+    client, rag = _query_client(monkeypatch, profiles)
+    # The agent path of the knowledgebase filter matches without the org.
+    widened = {"query": "what is acme", "mode": "naive", "metadata_filter": {"agent_kb_ids": ["kb_of_org_b"]}}
+    response = client.post("/query/data", json=widened, headers=bearer(ADMIN_TOKEN))
+    assert response.status_code == 400
+    rag.aquery_data.assert_not_awaited()
+
+
+def test_a_token_query_is_limited_to_the_verified_org(monkeypatch, profiles):
+    client, rag = _query_client(monkeypatch, profiles)
+    response = client.post("/query/data", json={"query": "what is acme", "mode": "naive"}, headers=bearer(ADMIN_TOKEN))
+    assert response.status_code == 200
+    param = rag.aquery_data.await_args.kwargs["param"]
+    assert param.org_id == "org_a" and not param.metadata_filter
+
+
+def test_the_backend_still_sends_its_own_knowledgebase_filter(monkeypatch, profiles):
+    client, rag = _query_client(monkeypatch, profiles)
+    body = {"query": "what is acme", "mode": "naive", "metadata_filter": {"user_id": "u", "team_kb_ids": ["kb"]}}
+    response = client.post("/query/data", json=body, headers={"X-API-Key": API_KEY, "X-Org-Id": "org_a"})
+    assert response.status_code == 200
+    assert rag.aquery_data.await_args.kwargs["param"].metadata_filter == body["metadata_filter"]

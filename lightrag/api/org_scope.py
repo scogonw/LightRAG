@@ -46,6 +46,23 @@ def refuse_org_scoped(request: Request, what: str) -> None:
         )
 
 
+def refuse_token_filters(request: Request, metadata_filter: Any) -> None:
+    """Refuse a caller-supplied knowledgebase filter from a Scogo-token caller.
+
+    ``metadata_filter`` selects documents by knowledgebase and access level,
+    and its agent, team and user paths match without the organization. API-key
+    callers (Scogo's backend) compute it from their own records; a signed-in
+    browser could put any knowledgebase id in it. Without one, a query is
+    limited to the verified organization's documents.
+    """
+    if scogo_principal(request) is not None and metadata_filter:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            "metadata_filter cannot be sent with a user access token; the query "
+            "is already limited to your organisation's documents.",
+        )
+
+
 def record_org(record: Any) -> str:
     """The owner of a single-owner record (doc status, full doc), or ''."""
     if isinstance(record, dict):

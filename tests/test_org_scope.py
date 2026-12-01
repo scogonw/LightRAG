@@ -536,3 +536,63 @@ async def test_health_audit_reports_only_the_orgs_documents():
     assert all(
         query and "ids" in query for index, query in client.queries if index != "status"
     )
+
+
+# --- shared graph records in an org's graph (review: shared graphs expose foreign sources) ---
+
+
+def _graph(*nodes, edges=()):
+    from lightrag.types import KnowledgeGraph, KnowledgeGraphEdge, KnowledgeGraphNode
+
+    return KnowledgeGraph(
+        nodes=[KnowledgeGraphNode(id=i, labels=[i], properties=p) for i, p in nodes],
+        edges=[
+            KnowledgeGraphEdge(id=f"{s}-{t}", type="r", source=s, target=t, properties=p)
+            for s, t, p in edges
+        ],
+    )
+
+
+def entry(org_id, resource):
+    return {"org_id": org_id, "resource_id": resource, "knowledgebase_id": f"kb_{resource}"}
+
+
+def test_org_graph_strips_other_orgs_sources_from_shared_nodes():
+    shared = {"org_id": A, "metadata": [entry(A, "ra"), entry(B, "rb")], "description": "d"}
+    view = _graph(("acme", shared)).filter_by_org(A)
+    props = view.nodes[0].properties
+    assert props["metadata"] == [entry(A, "ra")]
+    assert "rb" not in str(props) and props["org_id"] == A
+
+
+def test_org_graph_keeps_a_shared_node_another_org_wrote_last():
+    shared = {"org_id": B, "metadata": [entry(A, "ra"), entry(B, "rb")]}
+    view = _graph(("acme", shared)).filter_by_org(A)
+    assert [n.id for n in view.nodes] == ["acme"]
+    assert view.nodes[0].properties["org_id"] == A
+    assert view.nodes[0].properties["metadata"] == [entry(A, "ra")]
+
+
+def test_org_graph_drops_other_orgs_records_and_prunes_edges():
+    theirs = {"org_id": B, "metadata": [entry(B, "rb")]}
+    mine = {"org_id": A, "metadata": [entry(A, "ra")]}
+    edge = {"org_id": B, "metadata": [entry(A, "ra"), entry(B, "rb")]}
+    view = _graph(
+        ("x", mine), ("y", mine), ("z", theirs),
+        edges=[("x", "y", edge), ("x", "z", mine)],
+    ).filter_by_org(A)
+    assert sorted(n.id for n in view.nodes) == ["x", "y"]
+    assert [(e.source, e.target) for e in view.edges] == [("x", "y")]
+    assert view.edges[0].properties["metadata"] == [entry(A, "ra")]
+
+
+def test_org_graph_handles_legacy_and_encoded_metadata():
+    import json
+
+    legacy = {"org_id": A, "metadata": [{"resource_id": "ra"}]}  # entry predates per-entry org_id
+    encoded = {"org_id": B, "metadata": json.dumps([entry(A, "ra"), entry(B, "rb")])}
+    bare = {"org_id": A}
+    view = _graph(("l", legacy), ("e", encoded), ("b", bare)).filter_by_org(A)
+    props = {n.id: n.properties for n in view.nodes}
+    assert set(props) == {"l", "e", "b"}
+    assert json.loads(props["e"]["metadata"]) == [entry(A, "ra")]
