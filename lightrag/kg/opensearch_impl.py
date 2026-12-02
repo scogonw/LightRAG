@@ -57,15 +57,21 @@ def _escape_wildcard_pattern(value: str) -> str:
 
 
 def _build_doc_status_query(
-    status_filter: "DocStatus | None", file_path_filter: str | None
+    status_filter: "DocStatus | None",
+    file_path_filter: str | None,
+    org_id: str | None = None,
 ) -> dict:
     """Build the doc status bool query shared by listing, counting and aggregating.
 
     ``file_path`` is mapped as a plain ``keyword`` on this index (see
     ``_create_index_if_not_exists``), so it is matched directly rather than
-    through a ``.keyword`` subfield.
+    through a ``.keyword`` subfield. ``org_id`` limits the rows to one tenant;
+    an empty string matches nothing rather than every document.
     """
     must_clauses: list[dict] = []
+
+    if org_id is not None:
+        must_clauses.append(_org_id_clause(org_id))
 
     if status_filter is not None:
         must_clauses.append({"term": {"status": status_filter.value}})
@@ -364,6 +370,28 @@ def _org_id_clause(org_id: str) -> dict:
     }
 
 
+def _org_record_clause(org_id: str) -> dict:
+    """Match a record that belongs to *org_id*, wholly or as one of its sources.
+
+    Entities and relations are shared across organizations (one node per entity
+    name), and their top-level ``org_id`` is whichever org wrote last. Each
+    source document leaves its own entry in ``metadata`` with its ``org_id``,
+    so a shared record is matched through that entry too. Entries written
+    before ``org_id`` was stored per entry are covered by the top-level field.
+    The per-entry re-check in ``operate`` then prunes the other orgs' entries.
+    """
+    return {
+        "bool": {
+            "should": [
+                _org_id_clause(org_id),
+                {"term": {"metadata.org_id": org_id}},
+                {"term": {"metadata.org_id.keyword": org_id}},
+            ],
+            "minimum_should_match": 1,
+        }
+    }
+
+
 def _build_knowledgebase_filter(
     metadata_filter: dict | None, org_id: str | None = None
 ) -> dict | None:
@@ -390,7 +418,7 @@ def _build_knowledgebase_filter(
     if not metadata_filter:
         # Fallback: if only org_id is provided, filter by it directly
         if org_id:
-            return _org_id_clause(org_id)
+            return _org_record_clause(org_id)
         return None
 
     agent_kb_ids = metadata_filter.get("agent_kb_ids")
@@ -404,7 +432,7 @@ def _build_knowledgebase_filter(
     if not has_kb_params:
         # No knowledgebase params — fall back to org_id filter only
         if org_id:
-            return _org_id_clause(org_id)
+            return _org_record_clause(org_id)
         return None
 
     # --- Agent knowledgebase path ---
@@ -1460,6 +1488,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
         file_path_filter: str | None = None,
+        org_id: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination using PIT + search_after."""
         if not self._index_ready:
@@ -1472,7 +1501,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             sort_field = "updated_at"
         sort_order = "asc" if sort_direction.lower() == "asc" else "desc"
 
-        query = _build_doc_status_query(status_filter, file_path_filter)
+        query = _build_doc_status_query(status_filter, file_path_filter, org_id)
 
         skip_count = (page - 1) * page_size
 
@@ -1543,7 +1572,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
             return [], 0
 
     async def get_all_status_counts(
-        self, file_path_filter: str | None = None
+        self, file_path_filter: str | None = None, org_id: str | None = None
     ) -> dict[str, int]:
         """Get document counts for all statuses including an 'all' total."""
         if not self._index_ready:
@@ -1551,7 +1580,7 @@ class OpenSearchDocStatusStorage(DocStatusStorage):
         try:
             body = {
                 "size": 0,
-                "query": _build_doc_status_query(None, file_path_filter),
+                "query": _build_doc_status_query(None, file_path_filter, org_id),
                 "aggs": {"status_counts": {"terms": {"field": "status", "size": 100}}},
             }
             response = await self.client.search(index=self._index_name, body=body)
@@ -2069,7 +2098,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
         if not self._indices_ready:
             return {}
         try:
-            if metadata_filter:
+            if metadata_filter or org_id:
                 # Use search with IDs + metadata filter
                 os_filter = _build_knowledgebase_filter(metadata_filter, org_id)
                 must_clauses = [{"ids": {"values": node_ids}}]
@@ -2136,7 +2165,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     id_to_pair[edge_id] = (src, tgt)
             edge_ids = list(id_to_pair)
 
-            if metadata_filter:
+            if metadata_filter or org_id:
                 os_filter = _build_knowledgebase_filter(metadata_filter, org_id)
                 must_clauses: list[dict] = [{"ids": {"values": edge_ids}}]
                 if os_filter:
@@ -2220,7 +2249,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     ]
                 }
             }
-            if metadata_filter:
+            if metadata_filter or org_id:
                 os_filter = _build_knowledgebase_filter(metadata_filter, org_id)
                 if os_filter:
                     query = {"bool": {"must": [node_match, os_filter]}}
@@ -2282,7 +2311,7 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                     ]
                 }
             }
-            if metadata_filter:
+            if metadata_filter or org_id:
                 os_filter = _build_knowledgebase_filter(metadata_filter, org_id)
                 if os_filter:
                     query = {"bool": {"must": [node_match, os_filter]}}
@@ -2784,8 +2813,11 @@ class OpenSearchGraphStorage(BaseGraphStorage):
 
     # --- Query operations ---
 
-    async def get_all_labels(self) -> list[str]:
-        """Get all node IDs (entity names) sorted alphabetically."""
+    async def get_all_labels(self, org_id: str | None = None) -> list[str]:
+        """Get all node IDs (entity names) sorted alphabetically.
+
+        With ``org_id``, only entities drawn from that organization's documents.
+        """
         if not self._indices_ready:
             return []
         try:
@@ -2799,7 +2831,11 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 search_after = None
                 while True:
                     body = {
-                        "query": {"match_all": {}},
+                        "query": (
+                            _org_record_clause(org_id)
+                            if org_id is not None
+                            else {"match_all": {}}
+                        ),
                         "_source": False,
                         "size": 10000,
                         "pit": {"id": pit_id, "keep_alive": "1m"},
@@ -3438,14 +3474,21 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 self._mark_indices_missing()
             return []
 
-    async def get_popular_labels(self, limit: int = 300) -> list[str]:
-        """Get node labels ranked by edge degree (most connected first)."""
+    async def get_popular_labels(
+        self, limit: int = 300, org_id: str | None = None
+    ) -> list[str]:
+        """Get node labels ranked by edge degree (most connected first).
+
+        With ``org_id``, degree counts only relations drawn from that
+        organization's documents, so only its entities rank.
+        """
         if not self._indices_ready:
             return []
         try:
             await self._refresh_graph_indices_if_dirty(refresh_edges=True)
             body = {
                 "size": 0,
+                **({"query": _org_record_clause(org_id)} if org_id is not None else {}),
                 "aggs": {
                     "src": {"terms": {"field": "source_node_id", "size": limit * 2}},
                     "tgt": {"terms": {"field": "target_node_id", "size": limit * 2}},
@@ -3468,8 +3511,13 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                 self._mark_indices_missing()
             return []
 
-    async def search_labels(self, query: str, limit: int = 50) -> list[str]:
-        """Search node labels with wildcard and prefix matching."""
+    async def search_labels(
+        self, query: str, limit: int = 50, org_id: str | None = None
+    ) -> list[str]:
+        """Search node labels with wildcard and prefix matching.
+
+        With ``org_id``, only entities drawn from that organization's documents.
+        """
         query = query.strip()
         if not query:
             return []
@@ -3496,7 +3544,15 @@ class OpenSearchGraphStorage(BaseGraphStorage):
                                     }
                                 }
                             },
-                        ]
+                        ],
+                        # Explicit: with a filter present, should clauses
+                        # would otherwise become optional.
+                        "minimum_should_match": 1,
+                        **(
+                            {"filter": [_org_record_clause(org_id)]}
+                            if org_id is not None
+                            else {}
+                        ),
                     }
                 },
                 "_source": False,

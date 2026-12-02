@@ -3783,6 +3783,8 @@ async def kg_query(
         query_param.user_prompt or "",
         query_param.enable_rerank,
         str(query_param.metadata_filter) if query_param.metadata_filter else "",
+        # Answers are built from one org's documents; never serve them to another.
+        query_param.org_id or "",
     )
 
     cached_result = await handle_cache(
@@ -4951,10 +4953,10 @@ async def _get_node_data(
         if n is not None
     ]
 
-    if query_param.metadata_filter and node_datas:
+    if (query_param.metadata_filter or query_param.org_id) and node_datas:
         before_count = len(node_datas)
         node_datas = _filter_records_by_kb_access(
-            node_datas, query_param.metadata_filter, query_param.org_id
+            node_datas, query_param.metadata_filter or {}, query_param.org_id
         )
         logger.info(
             f"[_get_node_data] Per-entry access filter applied: "
@@ -5028,10 +5030,10 @@ async def _find_most_related_edges_from_entities(
     # get_edges_batch / edge_degrees_batch fall back to the base implementations
     # on some backends, which ignore metadata_filter entirely — so these edges
     # may have had no access check at all before this point.
-    if query_param.metadata_filter and all_edges_data:
+    if (query_param.metadata_filter or query_param.org_id) and all_edges_data:
         before_count = len(all_edges_data)
         all_edges_data = _filter_records_by_kb_access(
-            all_edges_data, query_param.metadata_filter, query_param.org_id
+            all_edges_data, query_param.metadata_filter or {}, query_param.org_id
         )
         logger.info(
             f"[_find_most_related_edges_from_entities] Per-entry access filter "
@@ -5202,10 +5204,10 @@ async def _find_related_text_unit_from_entities(
                 }
 
     # Step 7: Apply metadata filter to entity-related chunks
-    if query_param.metadata_filter and result_chunks:
+    if (query_param.metadata_filter or query_param.org_id) and result_chunks:
         before_count = len(result_chunks)
         filtered_chunks = _filter_chunks_by_kb_access(
-            result_chunks, query_param.metadata_filter, query_param.org_id
+            result_chunks, query_param.metadata_filter or {}, query_param.org_id
         )
         logger.info(
             f"[_find_related_text_unit_from_entities] Metadata filter applied: {len(filtered_chunks)}/{before_count} entity chunks passed"
@@ -5293,10 +5295,10 @@ async def _get_edge_data(
     # Relations maintain vector search order (sorted by similarity)
 
     # As above: get_edges_batch may not filter server-side on this backend.
-    if query_param.metadata_filter and edge_datas:
+    if (query_param.metadata_filter or query_param.org_id) and edge_datas:
         before_count = len(edge_datas)
         edge_datas = _filter_records_by_kb_access(
-            edge_datas, query_param.metadata_filter, query_param.org_id
+            edge_datas, query_param.metadata_filter or {}, query_param.org_id
         )
         logger.info(
             f"[_get_edge_data] Per-entry access filter applied: "
@@ -5346,10 +5348,10 @@ async def _find_most_related_entities_from_relationships(
         combined = {**node, "entity_name": entity_name}
         node_datas.append(combined)
 
-    if query_param.metadata_filter and node_datas:
+    if (query_param.metadata_filter or query_param.org_id) and node_datas:
         before_count = len(node_datas)
         node_datas = _filter_records_by_kb_access(
-            node_datas, query_param.metadata_filter, query_param.org_id
+            node_datas, query_param.metadata_filter or {}, query_param.org_id
         )
         logger.info(
             f"[_find_most_related_entities_from_relationships] Per-entry access "
@@ -5560,10 +5562,10 @@ async def _find_related_text_unit_from_relations(
                 }
 
     # Apply metadata filter to relation-related chunks
-    if query_param.metadata_filter and result_chunks:
+    if (query_param.metadata_filter or query_param.org_id) and result_chunks:
         before_count = len(result_chunks)
         filtered_chunks = _filter_chunks_by_kb_access(
-            result_chunks, query_param.metadata_filter, query_param.org_id
+            result_chunks, query_param.metadata_filter or {}, query_param.org_id
         )
         logger.info(
             f"[_find_related_text_unit_from_relations] Metadata filter applied: {len(filtered_chunks)}/{before_count} relation chunks passed"
@@ -5779,6 +5781,8 @@ async def naive_query(
         query_param.user_prompt or "",
         query_param.enable_rerank,
         str(query_param.metadata_filter) if query_param.metadata_filter else "",
+        # Answers are built from one org's documents; never serve them to another.
+        query_param.org_id or "",
     )
     cached_result = await handle_cache(
         hashing_kv, args_hash, user_query, query_param.mode, cache_type="query"

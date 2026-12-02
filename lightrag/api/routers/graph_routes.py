@@ -3,12 +3,54 @@ This module contains all graph-related routes for the LightRAG API.
 """
 
 from typing import Optional, Dict, Any
+import inspect
 import traceback
-from fastapi import APIRouter, Depends, Header, Query, HTTPException
+from fastapi import APIRouter, Depends, Header, Query, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from lightrag.utils import logger
 from ..utils_api import get_combined_auth_dependency
+from ..org_scope import belongs_to_org, exclusively_org, request_org_id
+
+#: Fields an org-scoped caller may not set by editing: they decide which
+#: organizations a record belongs to and which documents it came from.
+_PROTECTED_FIELDS = ("org_id", "metadata", "source_id")
+
+
+def _org_scoped_call(method, org_id: Optional[str], *args):
+    """Call a graph-storage method, limited to ``org_id`` when one is given.
+
+    A backend that cannot filter by organization refuses an org-scoped call
+    instead of answering for every organization.
+    """
+    if org_id is None:
+        return method(*args)
+    if "org_id" not in inspect.signature(method).parameters:
+        raise HTTPException(
+            status_code=501,
+            detail="This graph storage cannot limit results to one organization.",
+        )
+    return method(*args, org_id=org_id)
+
+
+async def _require_exclusive_node(rag, name: str, org_id: str) -> None:
+    """404 unless the entity is this org's; 409 if another org also draws on it."""
+    node = await rag.chunk_entity_relation_graph.get_node(name)
+    if not belongs_to_org(node, org_id):
+        raise HTTPException(status_code=404, detail=f"Entity '{name}' not found.")
+    if not exclusively_org(node, org_id):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Entity '{name}' is also drawn from other organizations' documents, "
+                "so it cannot be changed for one organization."
+            ),
+        )
+
+
+def _org_stamp(org_id: str) -> Dict[str, Any]:
+    """Tenant fields for a record an organization creates by hand."""
+    return {"org_id": org_id, "metadata": [{"org_id": org_id}]}
 
 router = APIRouter(tags=["graph"])
 
@@ -90,7 +132,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
     combined_auth = get_combined_auth_dependency(api_key)
 
     @router.get("/graph/label/list", dependencies=[Depends(combined_auth)])
-    async def get_graph_labels():
+    async def get_graph_labels(http_request: Request):
         """
         Get all graph labels
 
@@ -98,7 +140,14 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             List[str]: List of graph labels
         """
         try:
-            return await rag.get_graph_labels()
+            org_id = request_org_id(http_request)
+            if org_id is None:
+                return await rag.get_graph_labels()
+            return await _org_scoped_call(
+                rag.chunk_entity_relation_graph.get_all_labels, org_id
+            )
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Error getting graph labels: {str(e)}")
             logger.error(traceback.format_exc())
@@ -108,6 +157,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graph/label/popular", dependencies=[Depends(combined_auth)])
     async def get_popular_labels(
+        http_request: Request,
         limit: int = Query(
             300, description="Maximum number of popular labels to return", ge=1, le=1000
         ),
@@ -122,7 +172,13 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             List[str]: List of popular labels sorted by degree (highest first)
         """
         try:
-            return await rag.chunk_entity_relation_graph.get_popular_labels(limit)
+            return await _org_scoped_call(
+                rag.chunk_entity_relation_graph.get_popular_labels,
+                request_org_id(http_request),
+                limit,
+            )
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Error getting popular labels: {str(e)}")
             logger.error(traceback.format_exc())
@@ -132,6 +188,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graph/label/search", dependencies=[Depends(combined_auth)])
     async def search_labels(
+        http_request: Request,
         q: str = Query(..., description="Search query string"),
         limit: int = Query(
             50, description="Maximum number of search results to return", ge=1, le=100
@@ -148,7 +205,14 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             List[str]: List of matching labels sorted by relevance
         """
         try:
-            return await rag.chunk_entity_relation_graph.search_labels(q, limit)
+            return await _org_scoped_call(
+                rag.chunk_entity_relation_graph.search_labels,
+                request_org_id(http_request),
+                q,
+                limit,
+            )
+        except HTTPException:
+            raise
         except Exception as e:
             logger.error(f"Error searching labels with query '{q}': {str(e)}")
             logger.error(traceback.format_exc())
@@ -158,6 +222,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graphs", dependencies=[Depends(combined_auth)])
     async def get_knowledge_graph(
+        http_request: Request,
         label: str = Query(..., description="Label to get knowledge graph for"),
         max_depth: int = Query(3, description="Maximum depth of graph", ge=1),
         max_nodes: int = Query(1000, description="Maximum nodes to return", ge=1),
@@ -182,10 +247,12 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
                 f"get_knowledge_graph called with label: '{label}' (length: {len(label)}, repr: {repr(label)})"
             )
 
+            org_id = request_org_id(http_request)
             return await rag.get_knowledge_graph(
                 node_label=label,
                 max_depth=max_depth,
                 max_nodes=max_nodes,
+                **({"org_id": org_id} if org_id is not None else {}),
             )
         except Exception as e:
             logger.error(f"Error getting knowledge graph for label '{label}': {str(e)}")
@@ -245,7 +312,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             )
 
     @router.get("/graph/org/list", dependencies=[Depends(combined_auth)])
-    async def get_graph_org_ids():
+    async def get_graph_org_ids(http_request: Request):
         """List the org IDs present in the knowledge graph.
 
         Backs the WebUI's tenant selector: the UI has to know which orgs exist
@@ -260,6 +327,11 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             list[str]: Distinct org IDs, sorted. Empty when the backend cannot
             aggregate them (non-OpenSearch graph storage, or missing indices).
         """
+        org_id = request_org_id(http_request)
+        if org_id is not None:
+            # Listing every tenant is inherently cross-org; a scoped caller
+            # sees its own organization only.
+            return [org_id]
         try:
             lister = getattr(rag.chunk_entity_relation_graph, "list_org_ids", None)
             if lister is None:
@@ -278,6 +350,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
 
     @router.get("/graph/entity/exists", dependencies=[Depends(combined_auth)])
     async def check_entity_exists(
+        http_request: Request,
         name: str = Query(..., description="Entity name to check"),
     ):
         """
@@ -290,7 +363,12 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             Dict[str, bool]: Dictionary with 'exists' key indicating if entity exists
         """
         try:
-            exists = await rag.chunk_entity_relation_graph.has_node(name)
+            org_id = request_org_id(http_request)
+            if org_id is None:
+                exists = await rag.chunk_entity_relation_graph.has_node(name)
+            else:
+                node = await rag.chunk_entity_relation_graph.get_node(name)
+                exists = belongs_to_org(node, org_id)
             return {"exists": exists}
         except Exception as e:
             logger.error(f"Error checking entity existence for '{name}': {str(e)}")
@@ -300,7 +378,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             )
 
     @router.post("/graph/entity/edit", dependencies=[Depends(combined_auth)])
-    async def update_entity(request: EntityUpdateRequest):
+    async def update_entity(request: EntityUpdateRequest, http_request: Request):
         """
         Update an entity's properties in the knowledge graph
 
@@ -434,10 +512,29 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
                 }
             }
         """
+        updated_data = request.updated_data
+        org_id = request_org_id(http_request)
+        if org_id is not None:
+            await _require_exclusive_node(rag, request.entity_name, org_id)
+            updated_data = {
+                key: value
+                for key, value in updated_data.items()
+                if key not in _PROTECTED_FIELDS
+            }
+            new_name = updated_data.get("entity_name", request.entity_name)
+            if new_name != request.entity_name:
+                target = await rag.chunk_entity_relation_graph.get_node(new_name)
+                if target is not None and not exclusively_org(target, org_id):
+                    # Entity names are shared by every organization; renaming
+                    # onto another organization's entity would merge into it.
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"The name '{new_name}' is not available.",
+                    )
         try:
             result = await rag.aedit_entity(
                 entity_name=request.entity_name,
-                updated_data=request.updated_data,
+                updated_data=updated_data,
                 allow_rename=request.allow_rename,
                 allow_merge=request.allow_merge,
             )
@@ -490,7 +587,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             )
 
     @router.post("/graph/relation/edit", dependencies=[Depends(combined_auth)])
-    async def update_relation(request: RelationUpdateRequest):
+    async def update_relation(request: RelationUpdateRequest, http_request: Request):
         """Update a relation's properties in the knowledge graph
 
         Args:
@@ -499,11 +596,33 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
         Returns:
             Dict: Updated relation information
         """
+        updated_data = request.updated_data
+        org_id = request_org_id(http_request)
+        if org_id is not None:
+            edge = await rag.chunk_entity_relation_graph.get_edge(
+                request.source_id, request.target_id
+            )
+            label = f"'{request.source_id}' -> '{request.target_id}'"
+            if not belongs_to_org(edge, org_id):
+                raise HTTPException(status_code=404, detail=f"Relation {label} not found.")
+            if not exclusively_org(edge, org_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Relation {label} is also drawn from other organizations' "
+                        "documents, so it cannot be changed for one organization."
+                    ),
+                )
+            updated_data = {
+                key: value
+                for key, value in updated_data.items()
+                if key not in _PROTECTED_FIELDS
+            }
         try:
             result = await rag.aedit_relation(
                 source_entity=request.source_id,
                 target_entity=request.target_id,
-                updated_data=request.updated_data,
+                updated_data=updated_data,
             )
             return {
                 "status": "success",
@@ -525,7 +644,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             )
 
     @router.post("/graph/entity/create", dependencies=[Depends(combined_auth)])
-    async def create_entity(request: EntityCreateRequest):
+    async def create_entity(request: EntityCreateRequest, http_request: Request):
         """
         Create a new entity in the knowledge graph
 
@@ -575,9 +694,27 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             # - Vector embedding creation in entities_vdb
             # - Metadata population and defaults
             # - Index consistency via _edit_entity_done
+            entity_data = request.entity_data
+            org_id = request_org_id(http_request)
+            if org_id is not None:
+                if await rag.chunk_entity_relation_graph.has_node(request.entity_name):
+                    # Names are shared by every organization: say it is taken
+                    # without saying whose it is.
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"The name '{request.entity_name}' is not available.",
+                    )
+                entity_data = {
+                    **{
+                        key: value
+                        for key, value in entity_data.items()
+                        if key not in _PROTECTED_FIELDS
+                    },
+                    **_org_stamp(org_id),
+                }
             result = await rag.acreate_entity(
                 entity_name=request.entity_name,
-                entity_data=request.entity_data,
+                entity_data=entity_data,
             )
 
             return {
@@ -585,6 +722,8 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
                 "message": f"Entity '{request.entity_name}' created successfully",
                 "data": result,
             }
+        except HTTPException:
+            raise
         except ValueError as ve:
             logger.error(
                 f"Validation error creating entity '{request.entity_name}': {str(ve)}"
@@ -598,7 +737,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             )
 
     @router.post("/graph/relation/create", dependencies=[Depends(combined_auth)])
-    async def create_relation(request: RelationCreateRequest):
+    async def create_relation(request: RelationCreateRequest, http_request: Request):
         """
         Create a new relationship between two entities in the knowledge graph
 
@@ -661,10 +800,27 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             # - Duplicate relation checks
             # - Vector embedding creation in relationships_vdb
             # - Index consistency via _edit_relation_done
+            relation_data = request.relation_data
+            org_id = request_org_id(http_request)
+            if org_id is not None:
+                graph = rag.chunk_entity_relation_graph
+                for name in (request.source_entity, request.target_entity):
+                    if not belongs_to_org(await graph.get_node(name), org_id):
+                        raise HTTPException(
+                            status_code=404, detail=f"Entity '{name}' not found."
+                        )
+                relation_data = {
+                    **{
+                        key: value
+                        for key, value in relation_data.items()
+                        if key not in _PROTECTED_FIELDS
+                    },
+                    **_org_stamp(org_id),
+                }
             result = await rag.acreate_relation(
                 source_entity=request.source_entity,
                 target_entity=request.target_entity,
-                relation_data=request.relation_data,
+                relation_data=relation_data,
             )
 
             return {
@@ -672,6 +828,8 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
                 "message": f"Relation created successfully between '{request.source_entity}' and '{request.target_entity}'",
                 "data": result,
             }
+        except HTTPException:
+            raise
         except ValueError as ve:
             logger.error(
                 f"Validation error creating relation between '{request.source_entity}' and '{request.target_entity}': {str(ve)}"
@@ -687,7 +845,7 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             )
 
     @router.post("/graph/entities/merge", dependencies=[Depends(combined_auth)])
-    async def merge_entities(request: EntityMergeRequest):
+    async def merge_entities(request: EntityMergeRequest, http_request: Request):
         """
         Merge multiple entities into a single entity, preserving all relationships
 
@@ -743,6 +901,20 @@ def create_graph_routes(rag, api_key: Optional[str] = None):
             - Source entities will be permanently deleted after the merge
             - This operation cannot be undone, so verify entity names before merging
         """
+        org_id = request_org_id(http_request)
+        if org_id is not None:
+            # Merging deletes the sources and rewires their relations, so every
+            # entity involved must be this organization's alone.
+            for name in request.entities_to_change:
+                await _require_exclusive_node(rag, name, org_id)
+            target = await rag.chunk_entity_relation_graph.get_node(
+                request.entity_to_change_into
+            )
+            if target is not None and not exclusively_org(target, org_id):
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"The name '{request.entity_to_change_into}' is not available.",
+                )
         try:
             result = await rag.amerge_entities(
                 source_entities=request.entities_to_change,

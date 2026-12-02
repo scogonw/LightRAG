@@ -11,6 +11,7 @@ import asyncio
 from lightrag import LightRAG, QueryParam
 from lightrag.utils import TiktokenTokenizer
 from lightrag.api.utils_api import get_combined_auth_dependency
+from lightrag.api.org_scope import request_org_id
 from fastapi import Depends
 
 
@@ -509,6 +510,11 @@ class OllamaAPI:
                 # Add user_prompt to param_dict
                 if user_prompt is not None:
                     param_dict["user_prompt"] = user_prompt
+
+                # Answer from the named organization's documents only.
+                org_id = request_org_id(raw_request)
+                if org_id is not None:
+                    param_dict["org_id"] = org_id
 
                 query_param = QueryParam(**param_dict)
 

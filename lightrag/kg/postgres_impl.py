@@ -4349,6 +4349,7 @@ class PGDocStatusStorage(DocStatusStorage):
         sort_field: str = "updated_at",
         sort_direction: str = "desc",
         file_path_filter: str | None = None,
+        org_id: str | None = None,
     ) -> tuple[list[tuple[str, DocProcessingStatus]], int]:
         """Get documents with pagination support
 
@@ -4363,6 +4364,11 @@ class PGDocStatusStorage(DocStatusStorage):
         Returns:
             Tuple of (list of (doc_id, DocProcessingStatus) tuples, total_count)
         """
+        if org_id is not None:
+            raise NotImplementedError(
+                "Org-scoped document listing is only supported by the OpenSearch "
+                "and JSON doc status storages"
+            )
         start = time.perf_counter()
         status_filter_value = status_filter.value if status_filter is not None else None
         file_path_filter = normalize_search_filter(file_path_filter)
@@ -4528,7 +4534,7 @@ class PGDocStatusStorage(DocStatusStorage):
         return documents, total_count
 
     async def get_all_status_counts(
-        self, file_path_filter: str | None = None
+        self, file_path_filter: str | None = None, org_id: str | None = None
     ) -> dict[str, int]:
         """Get counts of documents in each status for all documents
 
@@ -4538,6 +4544,11 @@ class PGDocStatusStorage(DocStatusStorage):
         Returns:
             Dictionary mapping status names to counts, including 'all' field
         """
+        if org_id is not None:
+            raise NotImplementedError(
+                "Org-scoped document listing is only supported by the OpenSearch "
+                "and JSON doc status storages"
+            )
         start = time.perf_counter()
         file_path_filter = normalize_search_filter(file_path_filter)
         performance_timing_log(

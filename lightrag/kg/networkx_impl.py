@@ -3,7 +3,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import final
 
-from lightrag.types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
+from lightrag.types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge, org_view
 from lightrag.utils import logger
 from lightrag.base import BaseGraphStorage
 import networkx as nx
@@ -367,10 +367,13 @@ class NetworkXStorage(BaseGraphStorage):
         # only if both endpoints survive — matches the semantics of the
         # other batch methods that already filter by org_id.
         if org_id is not None:
+            # Shared nodes belong to every org with a source entry on them, not
+            # just the last writer (see types.org_view); the final result is
+            # pruned to the org's entries by filter_by_org below.
             allowed = {
                 n
                 for n, data in graph.nodes(data=True)
-                if data.get("org_id", "") == org_id
+                if org_view(data, org_id) is not None
             }
             graph = graph.subgraph(allowed)
 
@@ -518,6 +521,9 @@ class NetworkXStorage(BaseGraphStorage):
                 )
             )
             seen_edges.add(edge_id)
+
+        if org_id is not None:
+            result = result.filter_by_org(org_id)
 
         logger.info(
             f"[{self.workspace}] Subgraph query successful | Node count: {len(result.nodes)} | Edge count: {len(result.edges)}"

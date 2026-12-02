@@ -5,9 +5,10 @@ This module contains all query-related routes for the LightRAG API.
 import json
 import re
 from typing import Any, Dict, List, Literal, Optional
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from lightrag.base import QueryParam
 from lightrag.api.utils_api import get_combined_auth_dependency
+from lightrag.api.org_scope import refuse_token_filters
 from lightrag.utils import logger
 from pydantic import BaseModel, Field, field_validator
 
@@ -572,6 +573,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
     )
     async def query_text(
         request: QueryRequest,
+        http_request: Request,
         x_org_id: str = Header(..., alias="X-Org-Id", description="Organization ID for multi-tenancy (required)"),
     ):
         """
@@ -657,6 +659,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
                 - 422: Missing X-Org-Id header
                 - 500: Internal processing error (e.g., LLM service unavailable)
         """
+        refuse_token_filters(http_request, request.metadata_filter)
         try:
             param = request.to_query_params(
                 False
@@ -800,6 +803,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
     )
     async def query_text_stream(
         request: QueryRequest,
+        http_request: Request,
         x_org_id: str = Header(..., alias="X-Org-Id", description="Organization ID for multi-tenancy (required)"),
     ):
         """
@@ -928,6 +932,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             This endpoint is ideal for applications requiring flexible response delivery.
             Use streaming mode for real-time interfaces and non-streaming for batch processing.
         """
+        refuse_token_filters(http_request, request.metadata_filter)
         try:
             # Use the stream parameter from the request, defaulting to True if not specified
             stream_mode = request.stream if request.stream is not None else True
@@ -1319,6 +1324,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
     )
     async def query_data(
         request: QueryRequest,
+        http_request: Request,
         x_org_id: str = Header(..., alias="X-Org-Id", description="Organization ID for multi-tenancy (required)"),
     ):
         """
@@ -1423,6 +1429,7 @@ def create_query_routes(rag, api_key: Optional[str] = None, top_k: int = 60):
             This endpoint always includes references regardless of the include_references parameter,
             as structured data analysis typically requires source attribution.
         """
+        refuse_token_filters(http_request, request.metadata_filter)
         try:
             param = request.to_query_params(False)  # No streaming for data endpoint
             param.org_id = x_org_id
