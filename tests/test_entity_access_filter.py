@@ -237,13 +237,64 @@ def test_direct_vector_hits_are_rechecked_entry_by_entry_on_the_agent_path():
     assert chunks[1]["metadata"] == [mine]
 
 
-def test_direct_vector_hits_are_left_alone_off_the_agent_path():
+def test_direct_vector_hits_are_rechecked_on_the_team_and_user_paths_too():
+    """A member with a team knowledgebase: a hit that the flattened storage
+    filter admits on a cross-entry match is dropped, the rest are kept."""
+    team = _entry(TEAM_KB, "TEAM_MEMBERS", "res-team")
+    hits = [
+        {"id": "team", "content": "team", "distance": 0.9, "metadata": team},
+        {
+            "id": "cross",
+            "content": "cross",
+            "distance": 0.95,
+            "metadata": [_entry(TEAM_KB, "ONLY_ME"), _entry(OTHER_KB, "TEAM_MEMBERS")],
+        },
+        {"id": "mine", "content": "mine", "distance": 0.8, "metadata": _entry(USER_KB, "ONLY_ME")},
+        # Org-wide access, on an entry written before entries carried the org.
+        {
+            "id": "org",
+            "content": "org",
+            "distance": 0.7,
+            "org_id": ORG,
+            "metadata": _entry(OTHER_KB, "ORGANIZATION"),
+        },
+        {"id": "other", "content": "other", "distance": 0.6, "metadata": _entry(OTHER_KB, "ONLY_ME")},
+    ]
+    assert [c["chunk_id"] for c in _vector_context(hits, FILTER)] == ["team", "mine", "org"]
+
+
+def test_direct_vector_hits_are_left_to_the_storage_filter_without_access_rules():
+    """Unfiltered and org-only queries: nothing is re-checked, and a hit
+    without metadata is kept."""
     hits = [
         {"id": "a", "content": "a", "distance": 0.9, "metadata": _entry(OTHER_KB, "ONLY_ME")},
         {"id": "b", "content": "b", "distance": 0.8},
     ]
-    assert [c["chunk_id"] for c in _vector_context(hits, FILTER)] == ["a", "b"]
-    assert [c["chunk_id"] for c in _vector_context(hits, None)] == ["a", "b"]
+    org_only = {"user_id": None, "agent_kb_ids": [], "user_kb_ids": [], "team_kb_ids": []}
+    for metadata_filter in (None, {}, org_only):
+        assert [c["chunk_id"] for c in _vector_context(hits, metadata_filter)] == ["a", "b"]
+
+
+def test_a_pruned_chunk_does_not_name_the_file_it_was_ingested_from_last():
+    """A shared chunk stores the file name of the document ingested last. Once
+    an entry is dropped that name may be the dropped document's."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["ORGANIZATION"]}
+    mine = _entry(TEAM_KB, "ORGANIZATION", "res-mine")
+    shared = {
+        "content": "c",
+        "file_path": "private-salaries.pdf",
+        "metadata": [mine, _entry(OTHER_KB, "ONLY_ME", "res-private")],
+    }
+    assert _filter_chunks_by_kb_access([shared], member, ORG) == [
+        {"content": "c", "file_path": "unknown_source", "metadata": [mine]}
+    ]
+    # Nothing dropped: the name stays. No name stored: none is added.
+    whole = {"content": "d", "file_path": "handbook.pdf", "metadata": [mine]}
+    assert _filter_chunks_by_kb_access([whole], member, ORG)[0]["file_path"] == "handbook.pdf"
+    bare = {"content": "e", "metadata": [mine, _entry(OTHER_KB, "ONLY_ME")]}
+    assert "file_path" not in _filter_chunks_by_kb_access([bare], member, ORG)[0]
+    hits = [{"id": "s", "distance": 0.9, **shared}]
+    assert _vector_context(hits, member)[0]["file_path"] == "unknown_source"
 
 
 def test_agent_access_levels_do_not_touch_the_other_paths():

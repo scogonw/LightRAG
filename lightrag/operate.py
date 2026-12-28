@@ -195,6 +195,12 @@ def _filter_chunks_by_kb_access(
     not hand that document's ids and access level to the API response, and a
     caller that authorises per document must only see the documents this
     query was allowed to read.
+
+    Such a pruned chunk also loses its ``file_path``. A shared chunk stores one
+    file name, that of the document ingested last, and nothing ties it to an
+    entry, so once an entry is dropped the name may be the dropped document's.
+    It becomes ``unknown_source`` rather than name a file the caller cannot
+    read or cite the wrong one; the retained entries still identify the source.
     """
     out: list[dict] = []
     for chunk in chunks:
@@ -219,8 +225,24 @@ def _filter_chunks_by_kb_access(
         pruned["metadata"] = (
             accessible[0] if isinstance(chunk.get("metadata"), dict) else accessible
         )
+        if "file_path" in pruned:
+            pruned["file_path"] = "unknown_source"
         out.append(pruned)
     return out
+
+
+def _has_kb_access_params(metadata_filter: dict | None) -> bool:
+    """Whether a query carries knowledgebase access rules (agent, team, user).
+
+    False for an unfiltered query and for one limited to its org alone, which
+    the storage filter decides on the record's own ``org_id``.
+    """
+    if not metadata_filter:
+        return False
+    return any(
+        metadata_filter.get(key)
+        for key in ("agent_kb_ids", "user_id", "user_kb_ids", "team_kb_ids")
+    )
 
 
 def _filter_records_by_kb_access(
@@ -4058,16 +4080,17 @@ async def _get_vector_context(
         )
         # The storage filter matches a chunk's metadata list as flattened
         # arrays, so the knowledgebase and the access level can come from
-        # different entries of a chunk shared by several documents. On the agent
-        # path, where the caller chooses the levels, each entry is re-checked
-        # on its own before anything is scored or returned.
-        if results and (query_param.metadata_filter or {}).get("agent_kb_ids"):
+        # different entries of a chunk shared by several documents. Whenever
+        # knowledgebase access rules are active, each entry is re-checked on its
+        # own before anything is scored or returned, as graph-derived chunks
+        # are. An unfiltered or org-only query is left to the storage filter.
+        if results and _has_kb_access_params(query_param.metadata_filter):
             before_count = len(results)
             results = _filter_chunks_by_kb_access(
                 results, query_param.metadata_filter, query_param.org_id
             )
             logger.info(
-                f"[_get_vector_context] agent access re-check: {len(results)}/{before_count} chunks passed"
+                f"[_get_vector_context] access re-check: {len(results)}/{before_count} chunks passed"
             )
         raw_count = len(results) if results else 0
         raw_top = max((r.get("distance", 0.0) for r in results), default=0.0) if results else 0.0
