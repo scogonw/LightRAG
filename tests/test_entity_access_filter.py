@@ -125,6 +125,55 @@ def test_agent_path_is_exclusive():
     assert _filter_records_by_kb_access([team], agent_filter, ORG) == []
 
 
+ALL_LEVELS = ["CHAT_WIDGET", "ORGANIZATION", "TEAM_MEMBERS", "ONLY_ME"]
+
+
+def test_agent_path_admits_the_levels_the_caller_lists():
+    """A member's query on an agent's knowledgebases: the listed levels match,
+    in those knowledgebases only."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ALL_LEVELS}
+    for level in ALL_LEVELS:
+        assert _chunk_meta_matches_kb_filter(_entry(TEAM_KB, level), member, ORG)
+        assert not _chunk_meta_matches_kb_filter(_entry(OTHER_KB, level), member, ORG)
+    some = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["ORGANIZATION"]}
+    assert _chunk_meta_matches_kb_filter(_entry(TEAM_KB, "ORGANIZATION"), some, ORG)
+    assert not _chunk_meta_matches_kb_filter(_entry(TEAM_KB, "CHAT_WIDGET"), some, ORG)
+    assert not _chunk_meta_matches_kb_filter(_entry(TEAM_KB, "ONLY_ME"), some, ORG)
+
+
+@pytest.mark.parametrize("value", [None, [], "TEAM_MEMBERS", ["EVERYONE"], 1])
+def test_agent_path_fails_closed_on_a_missing_or_malformed_level_list(value):
+    agent_filter = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": value}
+    assert _chunk_meta_matches_kb_filter(_entry(TEAM_KB, "CHAT_WIDGET"), agent_filter, ORG)
+    for level in ALL_LEVELS[1:]:
+        assert not _chunk_meta_matches_kb_filter(_entry(TEAM_KB, level), agent_filter, ORG)
+
+
+def test_agent_access_levels_prune_records_entry_by_entry():
+    """An entity merged from the agent's knowledgebase and another one keeps
+    only the entry the query may read."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ALL_LEVELS}
+    record = {
+        "entity_name": "E",
+        "metadata": [_entry(TEAM_KB, "TEAM_MEMBERS"), _entry(OTHER_KB, "TEAM_MEMBERS")],
+    }
+    kept = _filter_records_by_kb_access([record], member, ORG)
+    assert [r["metadata"] for r in kept] == [[_entry(TEAM_KB, "TEAM_MEMBERS")]]
+    chunk = {"content": "c", "metadata": [_entry(TEAM_KB, "ONLY_ME")]}
+    assert len(_filter_chunks_by_kb_access([chunk], member, ORG)) == 1
+    assert _filter_chunks_by_kb_access([chunk], {"agent_kb_ids": [TEAM_KB]}, ORG) == []
+
+
+def test_agent_access_levels_do_not_touch_the_other_paths():
+    widened = {**FILTER, "agent_access_levels": ALL_LEVELS}
+    for kb in (TEAM_KB, USER_KB, OTHER_KB):
+        for level in ALL_LEVELS:
+            entry = _entry(kb, level)
+            assert _chunk_meta_matches_kb_filter(
+                entry, widened, ORG
+            ) == _chunk_meta_matches_kb_filter(entry, FILTER, ORG)
+
+
 def test_matches_chunk_filter_semantics_entry_by_entry():
     """The record filter must agree with the chunk filter on every single entry,
     so entities and chunks cannot disagree about who may read a document."""

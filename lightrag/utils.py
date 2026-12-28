@@ -3075,6 +3075,37 @@ def normalize_metadata_entries(metadata: Any) -> list[dict]:
 DOC_STATUS_ONLY_METADATA_KEYS = {"processing_start_time", "processing_end_time"}
 
 
+# Access levels a document can carry, and the one an agent's knowledgebases are
+# limited to unless the caller says otherwise.
+KB_ACCESS_LEVELS = ("CHAT_WIDGET", "ORGANIZATION", "TEAM_MEMBERS", "ONLY_ME")
+AGENT_KB_DEFAULT_ACCESS_LEVELS = ("CHAT_WIDGET",)
+
+
+def agent_kb_access_levels(metadata_filter: dict | None) -> list[str]:
+    """Access levels admitted in an agent's knowledgebases for this query.
+
+    A query that sets ``agent_kb_ids`` reads only those knowledgebases. By
+    default it gets their ``CHAT_WIDGET`` documents and nothing else, which is
+    the right answer for a website visitor. For a signed-in member the caller
+    may widen that with ``metadata_filter["agent_access_levels"]``, a list of
+    access levels; the caller then owns the per-document decision (team, owner)
+    that an access level alone cannot express, and must drop what the member
+    may not read.
+
+    Single source of truth for both access-control layers: the OpenSearch
+    filter (``opensearch_impl._build_knowledgebase_filter``) and the per-entry
+    re-check (``operate._chunk_meta_matches_kb_filter``).
+
+    Fails closed: a missing, empty or malformed value, and any unknown level,
+    widens nothing. The result is ordered as ``KB_ACCESS_LEVELS``.
+    """
+    requested = (metadata_filter or {}).get("agent_access_levels")
+    if not isinstance(requested, (list, tuple, set)):
+        return list(AGENT_KB_DEFAULT_ACCESS_LEVELS)
+    levels = [level for level in KB_ACCESS_LEVELS if level in requested]
+    return levels or list(AGENT_KB_DEFAULT_ACCESS_LEVELS)
+
+
 def build_metadata_entry(metadata: Any, org_id: str | None = None) -> dict:
     """Build the metadata entry stored on a document's chunks/entities/relations.
 

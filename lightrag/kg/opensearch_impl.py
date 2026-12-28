@@ -34,6 +34,7 @@ from ..utils import (
     compute_mdhash_id,
     _cooperative_yield,
     normalize_search_filter,
+    agent_kb_access_levels,
 )
 from ..types import KnowledgeGraph, KnowledgeGraphNode, KnowledgeGraphEdge
 from ..constants import GRAPH_FIELD_SEP
@@ -330,7 +331,13 @@ async def _bulk_remove_record_metadata(
 
 
 # Keys in metadata_filter that are consumed by the knowledgebase filter builder
-_KB_FILTER_KEYS = {"agent_kb_ids", "user_id", "user_kb_ids", "team_kb_ids"}
+_KB_FILTER_KEYS = {
+    "agent_kb_ids",
+    "agent_access_levels",
+    "user_id",
+    "user_kb_ids",
+    "team_kb_ids",
+}
 
 
 def _org_id_clause(org_id: str) -> dict:
@@ -399,6 +406,7 @@ def _build_knowledgebase_filter(
 
     Expects the following keys inside *metadata_filter*:
         - ``agent_kb_ids``  – list[str] | None
+        - ``agent_access_levels`` – list[str] | None
         - ``user_id``       – str | None
         - ``user_kb_ids``   – list[str] | None
         - ``team_kb_ids``   – list[str] | None
@@ -408,7 +416,8 @@ def _build_knowledgebase_filter(
 
     Filtering logic:
         1. If *agent_kb_ids* is non-empty, restrict to those knowledgebases
-           with ``CHAT_WIDGET`` access level.
+           with ``CHAT_WIDGET`` access level, or with the levels the caller
+           lists in *agent_access_levels* (see ``agent_kb_access_levels``).
         2. Otherwise build an OR of:
            a. Documents belonging to *org_id* with ORGANIZATION or CHAT_WIDGET access.
            b. (if *user_id* and *team_kb_ids*) team knowledgebases with
@@ -437,11 +446,17 @@ def _build_knowledgebase_filter(
 
     # --- Agent knowledgebase path ---
     if agent_kb_ids and len(agent_kb_ids) > 0:
+        levels = agent_kb_access_levels(metadata_filter)
+        level_clause = (
+            {"term": {"metadata.access_level.keyword": levels[0]}}
+            if len(levels) == 1
+            else {"terms": {"metadata.access_level.keyword": levels}}
+        )
         kb_filter = {
             "bool": {
                 "must": [
                     {"terms": {"metadata.knowledgebase_id.keyword": agent_kb_ids}},
-                    {"term": {"metadata.access_level.keyword": "CHAT_WIDGET"}},
+                    level_clause,
                 ]
             }
         }

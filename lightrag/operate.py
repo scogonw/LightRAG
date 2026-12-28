@@ -14,6 +14,7 @@ from lightrag.exceptions import (
     ChunkTokenLimitExceededError,
 )
 from lightrag.utils import (
+    agent_kb_access_levels,
     logger,
     compute_mdhash_id,
     Tokenizer,
@@ -93,7 +94,8 @@ def _chunk_meta_matches_kb_filter(
     same access rules as chunks returned by a vector search.
 
     A chunk passes if ANY of these conditions hold:
-      - agent path: ``access_level == CHAT_WIDGET`` and ``knowledgebase_id`` in ``agent_kb_ids``
+      - agent path: ``knowledgebase_id`` in ``agent_kb_ids`` and ``access_level`` is
+        ``CHAT_WIDGET``, or one of ``agent_access_levels`` when the caller sends them
       - org path: chunk's ``org_id`` matches and ``access_level`` in {ORGANIZATION, CHAT_WIDGET}
       - team path: ``knowledgebase_id`` in ``team_kb_ids`` and ``access_level`` in
         {ORGANIZATION, CHAT_WIDGET, TEAM_MEMBERS} (only when ``user_id`` is set)
@@ -120,7 +122,9 @@ def _chunk_meta_matches_kb_filter(
 
     # Agent path is exclusive when set.
     if agent_kb_ids:
-        return kb_id in agent_kb_ids and access_level == "CHAT_WIDGET"
+        return kb_id in agent_kb_ids and access_level in agent_kb_access_levels(
+            metadata_filter
+        )
 
     # Org path
     if org_id and chunk_org == org_id and access_level in _RESOURCE_ACCESS_LEVELS:
