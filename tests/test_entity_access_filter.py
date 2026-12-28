@@ -297,6 +297,25 @@ def test_a_pruned_chunk_does_not_name_the_file_it_was_ingested_from_last():
     assert _vector_context(hits, member)[0]["file_path"] == "unknown_source"
 
 
+def test_a_pruned_record_does_not_name_the_files_of_its_removed_sources():
+    """An entity's file_path joins the names of all its source documents."""
+    readable = _entry(TEAM_KB, "TEAM_MEMBERS", "res-handbook")
+    record = {
+        "entity_name": "E",
+        "file_path": "handbook.pdf<SEP>private-salaries.pdf",
+        "metadata": [readable, _entry(OTHER_KB, "ONLY_ME", "res-private")],
+    }
+    (kept,) = _filter_records_by_kb_access([record], FILTER, ORG)
+    assert kept["file_path"] == "unknown_source"
+    assert kept["metadata"] == [readable]
+    assert record["file_path"] == "handbook.pdf<SEP>private-salaries.pdf"
+    # Every source readable: the names stay. No name stored: none is added.
+    whole = {"entity_name": "F", "file_path": "handbook.pdf", "metadata": [readable]}
+    assert _filter_records_by_kb_access([whole], FILTER, ORG)[0]["file_path"] == "handbook.pdf"
+    bare = {"entity_name": "G", "metadata": [readable, _entry(OTHER_KB, "ONLY_ME")]}
+    assert "file_path" not in _filter_records_by_kb_access([bare], FILTER, ORG)[0]
+
+
 def test_agent_access_levels_do_not_touch_the_other_paths():
     widened = {**FILTER, "agent_access_levels": ALL_LEVELS}
     for kb in (TEAM_KB, USER_KB, OTHER_KB):

@@ -267,6 +267,11 @@ def _filter_records_by_kb_access(
     synthesised across all of its source documents, so a record kept on the
     strength of one accessible entry still carries text derived from the others.
     Closing that requires per-source descriptions, which is a separate change.
+
+    A record's ``file_path`` is different: it is the joined file names of every
+    source document, and nothing ties a name to an entry. A record that loses an
+    entry therefore reports ``unknown_source`` instead of names that may belong
+    to the documents just removed, as a pruned chunk does.
     """
     out: list[dict] = []
     for record in records:
@@ -288,6 +293,8 @@ def _filter_records_by_kb_access(
         pruned["metadata"] = (
             accessible[0] if isinstance(record.get("metadata"), dict) else accessible
         )
+        if len(accessible) < len(meta_list) and "file_path" in pruned:
+            pruned["file_path"] = "unknown_source"
         out.append(pruned)
     return out
 
