@@ -164,6 +164,88 @@ def test_agent_access_levels_prune_records_entry_by_entry():
     assert _filter_chunks_by_kb_access([chunk], {"agent_kb_ids": [TEAM_KB]}, ORG) == []
 
 
+def test_kept_chunks_carry_only_the_entries_the_query_may_read():
+    """A chunk shared with a document outside the agent's knowledgebases keeps
+    its content and loses that document's entry; the stored shape survives."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["ORGANIZATION"]}
+    mine = _entry(TEAM_KB, "ORGANIZATION", "res-mine")
+    private = _entry(OTHER_KB, "ONLY_ME", "res-private")
+    shared = {"content": "c", "chunk_id": "c1", "metadata": [mine, private]}
+    kept = _filter_chunks_by_kb_access([shared], member, ORG)
+    assert kept == [{"content": "c", "chunk_id": "c1", "metadata": [mine]}]
+    # The input is not modified, and a fully readable chunk is returned as it is.
+    assert shared["metadata"] == [mine, private]
+    whole = {"content": "d", "metadata": mine}
+    assert _filter_chunks_by_kb_access([whole], member, ORG)[0] is whole
+    both = {"content": "e", "metadata": [mine, _entry(TEAM_KB, "ORGANIZATION", "res-2")]}
+    assert _filter_chunks_by_kb_access([both], member, ORG)[0] is both
+
+
+def test_a_cross_entry_match_does_not_admit_a_chunk_on_the_agent_path():
+    """The knowledgebase from one entry and the level from another: the shape
+    the flattened storage filter lets through."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["TEAM_MEMBERS"]}
+    chunk = {
+        "content": "c",
+        "metadata": [_entry(TEAM_KB, "ONLY_ME"), _entry(OTHER_KB, "TEAM_MEMBERS")],
+    }
+    assert _filter_chunks_by_kb_access([chunk], member, ORG) == []
+
+
+class _FakeChunksVdb:
+    cosine_better_than_threshold = 0.2
+
+    def __init__(self, hits):
+        self.hits = hits
+
+    async def query(self, query, top_k, query_embedding=None, metadata_filter=None, org_id=None):
+        return [dict(hit) for hit in self.hits]
+
+
+def _vector_context(hits, metadata_filter):
+    import asyncio
+
+    from lightrag.base import QueryParam
+    from lightrag.operate import _get_vector_context
+
+    param = QueryParam(mode="naive", metadata_filter=metadata_filter, org_id=ORG)
+    return asyncio.run(_get_vector_context("q", _FakeChunksVdb(hits), param))
+
+
+def test_direct_vector_hits_are_rechecked_entry_by_entry_on_the_agent_path():
+    mine = _entry(TEAM_KB, "TEAM_MEMBERS", "res-mine")
+    hits = [
+        {"id": "ok", "content": "ok", "distance": 0.9, "metadata": mine},
+        # Returned by the storage filter on a cross-entry match.
+        {
+            "id": "cross",
+            "content": "cross",
+            "distance": 0.95,
+            "metadata": [_entry(TEAM_KB, "ONLY_ME"), _entry(OTHER_KB, "TEAM_MEMBERS")],
+        },
+        {
+            "id": "shared",
+            "content": "shared",
+            "distance": 0.8,
+            "metadata": [mine, _entry(OTHER_KB, "ONLY_ME", "res-private")],
+        },
+        {"id": "bare", "content": "bare", "distance": 0.7},
+    ]
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["TEAM_MEMBERS"]}
+    chunks = _vector_context(hits, member)
+    assert [c["chunk_id"] for c in chunks] == ["ok", "shared"]
+    assert chunks[1]["metadata"] == [mine]
+
+
+def test_direct_vector_hits_are_left_alone_off_the_agent_path():
+    hits = [
+        {"id": "a", "content": "a", "distance": 0.9, "metadata": _entry(OTHER_KB, "ONLY_ME")},
+        {"id": "b", "content": "b", "distance": 0.8},
+    ]
+    assert [c["chunk_id"] for c in _vector_context(hits, FILTER)] == ["a", "b"]
+    assert [c["chunk_id"] for c in _vector_context(hits, None)] == ["a", "b"]
+
+
 def test_agent_access_levels_do_not_touch_the_other_paths():
     widened = {**FILTER, "agent_access_levels": ALL_LEVELS}
     for kb in (TEAM_KB, USER_KB, OTHER_KB):

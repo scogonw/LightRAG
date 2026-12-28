@@ -188,6 +188,13 @@ def _filter_chunks_by_kb_access(
 
     A chunk's ``metadata`` may be a dict or a list of dicts (multi-source chunks).
     The chunk is kept if any metadata entry satisfies the access rules.
+
+    A kept chunk is returned as a copy that carries only the entries that
+    satisfy them, as ``_filter_records_by_kb_access`` does for entities and
+    relations: a chunk shared with a document outside the caller's reach must
+    not hand that document's ids and access level to the API response, and a
+    caller that authorises per document must only see the documents this
+    query was allowed to read.
     """
     out: list[dict] = []
     for chunk in chunks:
@@ -195,13 +202,24 @@ def _filter_chunks_by_kb_access(
         if meta_list is None:
             continue
         chunk_org = chunk.get("org_id")
-        if any(
-            _chunk_meta_matches_kb_filter(
+        accessible = [
+            m
+            for m in meta_list
+            if _chunk_meta_matches_kb_filter(
                 _entry_with_record_org(m, chunk_org), metadata_filter, org_id
             )
-            for m in meta_list
-        ):
+        ]
+        if not accessible:
+            continue
+        if len(accessible) == len(meta_list):
             out.append(chunk)
+            continue
+        pruned = dict(chunk)
+        # Preserve the stored shape: a single dict stays a dict.
+        pruned["metadata"] = (
+            accessible[0] if isinstance(chunk.get("metadata"), dict) else accessible
+        )
+        out.append(pruned)
     return out
 
 
@@ -4038,6 +4056,19 @@ async def _get_vector_context(
             query, top_k=search_top_k, query_embedding=query_embedding,
             metadata_filter=query_param.metadata_filter, org_id=query_param.org_id
         )
+        # The storage filter matches a chunk's metadata list as flattened
+        # arrays, so the knowledgebase and the access level can come from
+        # different entries of a chunk shared by several documents. On the agent
+        # path, where the caller chooses the levels, each entry is re-checked
+        # on its own before anything is scored or returned.
+        if results and (query_param.metadata_filter or {}).get("agent_kb_ids"):
+            before_count = len(results)
+            results = _filter_chunks_by_kb_access(
+                results, query_param.metadata_filter, query_param.org_id
+            )
+            logger.info(
+                f"[_get_vector_context] agent access re-check: {len(results)}/{before_count} chunks passed"
+            )
         raw_count = len(results) if results else 0
         raw_top = max((r.get("distance", 0.0) for r in results), default=0.0) if results else 0.0
         gap = query_param.cosine_threshold_gap or 0.0
