@@ -125,6 +125,207 @@ def test_agent_path_is_exclusive():
     assert _filter_records_by_kb_access([team], agent_filter, ORG) == []
 
 
+ALL_LEVELS = ["CHAT_WIDGET", "ORGANIZATION", "TEAM_MEMBERS", "ONLY_ME"]
+
+
+def test_agent_path_admits_the_levels_the_caller_lists():
+    """A member's query on an agent's knowledgebases: the listed levels match,
+    in those knowledgebases only."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ALL_LEVELS}
+    for level in ALL_LEVELS:
+        assert _chunk_meta_matches_kb_filter(_entry(TEAM_KB, level), member, ORG)
+        assert not _chunk_meta_matches_kb_filter(_entry(OTHER_KB, level), member, ORG)
+    some = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["ORGANIZATION"]}
+    assert _chunk_meta_matches_kb_filter(_entry(TEAM_KB, "ORGANIZATION"), some, ORG)
+    assert not _chunk_meta_matches_kb_filter(_entry(TEAM_KB, "CHAT_WIDGET"), some, ORG)
+    assert not _chunk_meta_matches_kb_filter(_entry(TEAM_KB, "ONLY_ME"), some, ORG)
+
+
+@pytest.mark.parametrize("value", [None, [], "TEAM_MEMBERS", ["EVERYONE"], 1])
+def test_agent_path_fails_closed_on_a_missing_or_malformed_level_list(value):
+    agent_filter = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": value}
+    assert _chunk_meta_matches_kb_filter(_entry(TEAM_KB, "CHAT_WIDGET"), agent_filter, ORG)
+    for level in ALL_LEVELS[1:]:
+        assert not _chunk_meta_matches_kb_filter(_entry(TEAM_KB, level), agent_filter, ORG)
+
+
+def test_agent_access_levels_prune_records_entry_by_entry():
+    """An entity merged from the agent's knowledgebase and another one keeps
+    only the entry the query may read."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ALL_LEVELS}
+    record = {
+        "entity_name": "E",
+        "metadata": [_entry(TEAM_KB, "TEAM_MEMBERS"), _entry(OTHER_KB, "TEAM_MEMBERS")],
+    }
+    kept = _filter_records_by_kb_access([record], member, ORG)
+    assert [r["metadata"] for r in kept] == [[_entry(TEAM_KB, "TEAM_MEMBERS")]]
+    chunk = {"content": "c", "metadata": [_entry(TEAM_KB, "ONLY_ME")]}
+    assert len(_filter_chunks_by_kb_access([chunk], member, ORG)) == 1
+    assert _filter_chunks_by_kb_access([chunk], {"agent_kb_ids": [TEAM_KB]}, ORG) == []
+
+
+def test_kept_chunks_carry_only_the_entries_the_query_may_read():
+    """A chunk shared with a document outside the agent's knowledgebases keeps
+    its content and loses that document's entry; the stored shape survives."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["ORGANIZATION"]}
+    mine = _entry(TEAM_KB, "ORGANIZATION", "res-mine")
+    private = _entry(OTHER_KB, "ONLY_ME", "res-private")
+    shared = {"content": "c", "chunk_id": "c1", "metadata": [mine, private]}
+    kept = _filter_chunks_by_kb_access([shared], member, ORG)
+    assert kept == [{"content": "c", "chunk_id": "c1", "metadata": [mine]}]
+    # The input is not modified, and a fully readable chunk is returned as it is.
+    assert shared["metadata"] == [mine, private]
+    whole = {"content": "d", "metadata": mine}
+    assert _filter_chunks_by_kb_access([whole], member, ORG)[0] is whole
+    both = {"content": "e", "metadata": [mine, _entry(TEAM_KB, "ORGANIZATION", "res-2")]}
+    assert _filter_chunks_by_kb_access([both], member, ORG)[0] is both
+
+
+def test_a_cross_entry_match_does_not_admit_a_chunk_on_the_agent_path():
+    """The knowledgebase from one entry and the level from another: the shape
+    the flattened storage filter lets through."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["TEAM_MEMBERS"]}
+    chunk = {
+        "content": "c",
+        "metadata": [_entry(TEAM_KB, "ONLY_ME"), _entry(OTHER_KB, "TEAM_MEMBERS")],
+    }
+    assert _filter_chunks_by_kb_access([chunk], member, ORG) == []
+
+
+class _FakeChunksVdb:
+    cosine_better_than_threshold = 0.2
+
+    def __init__(self, hits):
+        self.hits = hits
+
+    async def query(self, query, top_k, query_embedding=None, metadata_filter=None, org_id=None):
+        return [dict(hit) for hit in self.hits]
+
+
+def _vector_context(hits, metadata_filter):
+    import asyncio
+
+    from lightrag.base import QueryParam
+    from lightrag.operate import _get_vector_context
+
+    param = QueryParam(mode="naive", metadata_filter=metadata_filter, org_id=ORG)
+    return asyncio.run(_get_vector_context("q", _FakeChunksVdb(hits), param))
+
+
+def test_direct_vector_hits_are_rechecked_entry_by_entry_on_the_agent_path():
+    mine = _entry(TEAM_KB, "TEAM_MEMBERS", "res-mine")
+    hits = [
+        {"id": "ok", "content": "ok", "distance": 0.9, "metadata": mine},
+        # Returned by the storage filter on a cross-entry match.
+        {
+            "id": "cross",
+            "content": "cross",
+            "distance": 0.95,
+            "metadata": [_entry(TEAM_KB, "ONLY_ME"), _entry(OTHER_KB, "TEAM_MEMBERS")],
+        },
+        {
+            "id": "shared",
+            "content": "shared",
+            "distance": 0.8,
+            "metadata": [mine, _entry(OTHER_KB, "ONLY_ME", "res-private")],
+        },
+        {"id": "bare", "content": "bare", "distance": 0.7},
+    ]
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["TEAM_MEMBERS"]}
+    chunks = _vector_context(hits, member)
+    assert [c["chunk_id"] for c in chunks] == ["ok", "shared"]
+    assert chunks[1]["metadata"] == [mine]
+
+
+def test_direct_vector_hits_are_rechecked_on_the_team_and_user_paths_too():
+    """A member with a team knowledgebase: a hit that the flattened storage
+    filter admits on a cross-entry match is dropped, the rest are kept."""
+    team = _entry(TEAM_KB, "TEAM_MEMBERS", "res-team")
+    hits = [
+        {"id": "team", "content": "team", "distance": 0.9, "metadata": team},
+        {
+            "id": "cross",
+            "content": "cross",
+            "distance": 0.95,
+            "metadata": [_entry(TEAM_KB, "ONLY_ME"), _entry(OTHER_KB, "TEAM_MEMBERS")],
+        },
+        {"id": "mine", "content": "mine", "distance": 0.8, "metadata": _entry(USER_KB, "ONLY_ME")},
+        # Org-wide access, on an entry written before entries carried the org.
+        {
+            "id": "org",
+            "content": "org",
+            "distance": 0.7,
+            "org_id": ORG,
+            "metadata": _entry(OTHER_KB, "ORGANIZATION"),
+        },
+        {"id": "other", "content": "other", "distance": 0.6, "metadata": _entry(OTHER_KB, "ONLY_ME")},
+    ]
+    assert [c["chunk_id"] for c in _vector_context(hits, FILTER)] == ["team", "mine", "org"]
+
+
+def test_direct_vector_hits_are_left_to_the_storage_filter_without_access_rules():
+    """Unfiltered and org-only queries: nothing is re-checked, and a hit
+    without metadata is kept."""
+    hits = [
+        {"id": "a", "content": "a", "distance": 0.9, "metadata": _entry(OTHER_KB, "ONLY_ME")},
+        {"id": "b", "content": "b", "distance": 0.8},
+    ]
+    org_only = {"user_id": None, "agent_kb_ids": [], "user_kb_ids": [], "team_kb_ids": []}
+    for metadata_filter in (None, {}, org_only):
+        assert [c["chunk_id"] for c in _vector_context(hits, metadata_filter)] == ["a", "b"]
+
+
+def test_a_pruned_chunk_does_not_name_the_file_it_was_ingested_from_last():
+    """A shared chunk stores the file name of the document ingested last. Once
+    an entry is dropped that name may be the dropped document's."""
+    member = {"agent_kb_ids": [TEAM_KB], "agent_access_levels": ["ORGANIZATION"]}
+    mine = _entry(TEAM_KB, "ORGANIZATION", "res-mine")
+    shared = {
+        "content": "c",
+        "file_path": "private-salaries.pdf",
+        "metadata": [mine, _entry(OTHER_KB, "ONLY_ME", "res-private")],
+    }
+    assert _filter_chunks_by_kb_access([shared], member, ORG) == [
+        {"content": "c", "file_path": "unknown_source", "metadata": [mine]}
+    ]
+    # Nothing dropped: the name stays. No name stored: none is added.
+    whole = {"content": "d", "file_path": "handbook.pdf", "metadata": [mine]}
+    assert _filter_chunks_by_kb_access([whole], member, ORG)[0]["file_path"] == "handbook.pdf"
+    bare = {"content": "e", "metadata": [mine, _entry(OTHER_KB, "ONLY_ME")]}
+    assert "file_path" not in _filter_chunks_by_kb_access([bare], member, ORG)[0]
+    hits = [{"id": "s", "distance": 0.9, **shared}]
+    assert _vector_context(hits, member)[0]["file_path"] == "unknown_source"
+
+
+def test_a_pruned_record_does_not_name_the_files_of_its_removed_sources():
+    """An entity's file_path joins the names of all its source documents."""
+    readable = _entry(TEAM_KB, "TEAM_MEMBERS", "res-handbook")
+    record = {
+        "entity_name": "E",
+        "file_path": "handbook.pdf<SEP>private-salaries.pdf",
+        "metadata": [readable, _entry(OTHER_KB, "ONLY_ME", "res-private")],
+    }
+    (kept,) = _filter_records_by_kb_access([record], FILTER, ORG)
+    assert kept["file_path"] == "unknown_source"
+    assert kept["metadata"] == [readable]
+    assert record["file_path"] == "handbook.pdf<SEP>private-salaries.pdf"
+    # Every source readable: the names stay. No name stored: none is added.
+    whole = {"entity_name": "F", "file_path": "handbook.pdf", "metadata": [readable]}
+    assert _filter_records_by_kb_access([whole], FILTER, ORG)[0]["file_path"] == "handbook.pdf"
+    bare = {"entity_name": "G", "metadata": [readable, _entry(OTHER_KB, "ONLY_ME")]}
+    assert "file_path" not in _filter_records_by_kb_access([bare], FILTER, ORG)[0]
+
+
+def test_agent_access_levels_do_not_touch_the_other_paths():
+    widened = {**FILTER, "agent_access_levels": ALL_LEVELS}
+    for kb in (TEAM_KB, USER_KB, OTHER_KB):
+        for level in ALL_LEVELS:
+            entry = _entry(kb, level)
+            assert _chunk_meta_matches_kb_filter(
+                entry, widened, ORG
+            ) == _chunk_meta_matches_kb_filter(entry, FILTER, ORG)
+
+
 def test_matches_chunk_filter_semantics_entry_by_entry():
     """The record filter must agree with the chunk filter on every single entry,
     so entities and chunks cannot disagree about who may read a document."""

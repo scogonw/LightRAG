@@ -145,6 +145,71 @@ def test_agent_path_is_exclusive_and_has_no_org_clause():
     ]
 
 
+def _agent_levels(agent_access_levels):
+    """The access-level clause of the agent path for a given request value."""
+    body = _build_knowledgebase_filter(
+        {
+            "user_id": "user_x",
+            "agent_kb_ids": ["drive_agent"],
+            "agent_access_levels": agent_access_levels,
+        },
+        ORG,
+    )
+    assert body["bool"]["must"][0] == {
+        "terms": {"metadata.knowledgebase_id.keyword": ["drive_agent"]}
+    }
+    return body["bool"]["must"][1]
+
+
+def test_agent_path_admits_the_levels_the_caller_lists():
+    """A signed-in member's query may read more of the agent's knowledgebases
+    than their widget documents; the knowledgebase restriction stays."""
+    assert _agent_levels(
+        ["ONLY_ME", "CHAT_WIDGET", "ORGANIZATION", "TEAM_MEMBERS"]
+    ) == {
+        "terms": {
+            "metadata.access_level.keyword": [
+                "CHAT_WIDGET",
+                "ORGANIZATION",
+                "TEAM_MEMBERS",
+                "ONLY_ME",
+            ]
+        }
+    }
+    assert _agent_levels(["ORGANIZATION", "CHAT_WIDGET"]) == {
+        "terms": {"metadata.access_level.keyword": ["CHAT_WIDGET", "ORGANIZATION"]}
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    [None, [], "ORGANIZATION", {"ORGANIZATION": True}, ["EVERYONE"], [None, 7], 1],
+)
+def test_agent_path_fails_closed_on_a_missing_or_malformed_level_list(value):
+    assert _agent_levels(value) == {
+        "term": {"metadata.access_level.keyword": "CHAT_WIDGET"}
+    }
+
+
+def test_agent_path_ignores_unknown_levels_beside_known_ones():
+    assert _agent_levels(["EVERYONE", "ORGANIZATION"]) == {
+        "term": {"metadata.access_level.keyword": "ORGANIZATION"}
+    }
+
+
+def test_agent_access_levels_do_nothing_without_agent_knowledgebases():
+    """The key only shapes the agent path: it neither opens that path nor
+    widens the org / team / user one."""
+    base = {"user_id": "user_x", "agent_kb_ids": [], "team_kb_ids": ["drive_team"]}
+    levels = ["CHAT_WIDGET", "ORGANIZATION", "TEAM_MEMBERS", "ONLY_ME"]
+    assert _build_knowledgebase_filter(
+        {**base, "agent_access_levels": levels}, ORG
+    ) == _build_knowledgebase_filter(base, ORG)
+    assert _build_knowledgebase_filter(
+        {"agent_access_levels": levels}, ORG
+    ) == _build_knowledgebase_filter(None, ORG)
+
+
 def test_no_org_and_no_kb_params_yields_no_filter():
     assert _build_knowledgebase_filter(None, None) is None
     assert (

@@ -14,6 +14,7 @@ from lightrag.exceptions import (
     ChunkTokenLimitExceededError,
 )
 from lightrag.utils import (
+    agent_kb_access_levels,
     logger,
     compute_mdhash_id,
     Tokenizer,
@@ -93,7 +94,8 @@ def _chunk_meta_matches_kb_filter(
     same access rules as chunks returned by a vector search.
 
     A chunk passes if ANY of these conditions hold:
-      - agent path: ``access_level == CHAT_WIDGET`` and ``knowledgebase_id`` in ``agent_kb_ids``
+      - agent path: ``knowledgebase_id`` in ``agent_kb_ids`` and ``access_level`` is
+        ``CHAT_WIDGET``, or one of ``agent_access_levels`` when the caller sends them
       - org path: chunk's ``org_id`` matches and ``access_level`` in {ORGANIZATION, CHAT_WIDGET}
       - team path: ``knowledgebase_id`` in ``team_kb_ids`` and ``access_level`` in
         {ORGANIZATION, CHAT_WIDGET, TEAM_MEMBERS} (only when ``user_id`` is set)
@@ -120,7 +122,9 @@ def _chunk_meta_matches_kb_filter(
 
     # Agent path is exclusive when set.
     if agent_kb_ids:
-        return kb_id in agent_kb_ids and access_level == "CHAT_WIDGET"
+        return kb_id in agent_kb_ids and access_level in agent_kb_access_levels(
+            metadata_filter
+        )
 
     # Org path
     if org_id and chunk_org == org_id and access_level in _RESOURCE_ACCESS_LEVELS:
@@ -184,6 +188,19 @@ def _filter_chunks_by_kb_access(
 
     A chunk's ``metadata`` may be a dict or a list of dicts (multi-source chunks).
     The chunk is kept if any metadata entry satisfies the access rules.
+
+    A kept chunk is returned as a copy that carries only the entries that
+    satisfy them, as ``_filter_records_by_kb_access`` does for entities and
+    relations: a chunk shared with a document outside the caller's reach must
+    not hand that document's ids and access level to the API response, and a
+    caller that authorises per document must only see the documents this
+    query was allowed to read.
+
+    Such a pruned chunk also loses its ``file_path``. A shared chunk stores one
+    file name, that of the document ingested last, and nothing ties it to an
+    entry, so once an entry is dropped the name may be the dropped document's.
+    It becomes ``unknown_source`` rather than name a file the caller cannot
+    read or cite the wrong one; the retained entries still identify the source.
     """
     out: list[dict] = []
     for chunk in chunks:
@@ -191,14 +208,41 @@ def _filter_chunks_by_kb_access(
         if meta_list is None:
             continue
         chunk_org = chunk.get("org_id")
-        if any(
-            _chunk_meta_matches_kb_filter(
+        accessible = [
+            m
+            for m in meta_list
+            if _chunk_meta_matches_kb_filter(
                 _entry_with_record_org(m, chunk_org), metadata_filter, org_id
             )
-            for m in meta_list
-        ):
+        ]
+        if not accessible:
+            continue
+        if len(accessible) == len(meta_list):
             out.append(chunk)
+            continue
+        pruned = dict(chunk)
+        # Preserve the stored shape: a single dict stays a dict.
+        pruned["metadata"] = (
+            accessible[0] if isinstance(chunk.get("metadata"), dict) else accessible
+        )
+        if "file_path" in pruned:
+            pruned["file_path"] = "unknown_source"
+        out.append(pruned)
     return out
+
+
+def _has_kb_access_params(metadata_filter: dict | None) -> bool:
+    """Whether a query carries knowledgebase access rules (agent, team, user).
+
+    False for an unfiltered query and for one limited to its org alone, which
+    the storage filter decides on the record's own ``org_id``.
+    """
+    if not metadata_filter:
+        return False
+    return any(
+        metadata_filter.get(key)
+        for key in ("agent_kb_ids", "user_id", "user_kb_ids", "team_kb_ids")
+    )
 
 
 def _filter_records_by_kb_access(
@@ -223,6 +267,11 @@ def _filter_records_by_kb_access(
     synthesised across all of its source documents, so a record kept on the
     strength of one accessible entry still carries text derived from the others.
     Closing that requires per-source descriptions, which is a separate change.
+
+    A record's ``file_path`` is different: it is the joined file names of every
+    source document, and nothing ties a name to an entry. A record that loses an
+    entry therefore reports ``unknown_source`` instead of names that may belong
+    to the documents just removed, as a pruned chunk does.
     """
     out: list[dict] = []
     for record in records:
@@ -244,6 +293,8 @@ def _filter_records_by_kb_access(
         pruned["metadata"] = (
             accessible[0] if isinstance(record.get("metadata"), dict) else accessible
         )
+        if len(accessible) < len(meta_list) and "file_path" in pruned:
+            pruned["file_path"] = "unknown_source"
         out.append(pruned)
     return out
 
@@ -4034,6 +4085,20 @@ async def _get_vector_context(
             query, top_k=search_top_k, query_embedding=query_embedding,
             metadata_filter=query_param.metadata_filter, org_id=query_param.org_id
         )
+        # The storage filter matches a chunk's metadata list as flattened
+        # arrays, so the knowledgebase and the access level can come from
+        # different entries of a chunk shared by several documents. Whenever
+        # knowledgebase access rules are active, each entry is re-checked on its
+        # own before anything is scored or returned, as graph-derived chunks
+        # are. An unfiltered or org-only query is left to the storage filter.
+        if results and _has_kb_access_params(query_param.metadata_filter):
+            before_count = len(results)
+            results = _filter_chunks_by_kb_access(
+                results, query_param.metadata_filter, query_param.org_id
+            )
+            logger.info(
+                f"[_get_vector_context] access re-check: {len(results)}/{before_count} chunks passed"
+            )
         raw_count = len(results) if results else 0
         raw_top = max((r.get("distance", 0.0) for r in results), default=0.0) if results else 0.0
         gap = query_param.cosine_threshold_gap or 0.0
